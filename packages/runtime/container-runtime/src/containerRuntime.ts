@@ -319,8 +319,7 @@ import {
 	recentBatchInfoBlobName,
 	RetriableSummaryError,
 	rootHasIsolatedChannels,
-	// eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
-	type SubmitSummaryResult,
+	type SubmitSummaryCallbackResult,
 	type Summarizer,
 	SummarizerClientElection,
 	summarizerClientType,
@@ -4639,8 +4638,9 @@ export class ContainerRuntime
 	 * @param options - options controlling how the summary is generated or submitted
 	 */
 
-	// eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
-	public async submitSummary(options: ISubmitSummaryOptions): Promise<SubmitSummaryResult> {
+	public async submitSummary(
+		options: ISubmitSummaryOptions,
+	): Promise<SubmitSummaryCallbackResult> {
 		const {
 			cancellationToken,
 			fullTree = false,
@@ -4786,8 +4786,8 @@ export class ContainerRuntime
 				}
 			}
 
-			// Helper function to check whether we should still continue between each async step.
-			const checkContinue = (): { continue: true } | { continue: false; error: string } => {
+			// Return why the submission must stop, or undefined if it can continue.
+			const getStopReason = (): { error: LoggingError; canceled?: true } | undefined => {
 				// Do not check for loss of connectivity directly! Instead leave it up to
 				// RunWhileConnectedCoordinator to control policy in a single place.
 				// This will allow easier change of design if we chose to. For example, we may chose to allow
@@ -4795,7 +4795,7 @@ export class ContainerRuntime
 				// Also checking for cancellation is a must as summary process may be abandoned for other reasons,
 				// like loss of connectivity for main (interactive) client.
 				if (cancellationToken.cancelled) {
-					return { continue: false, error: "disconnected" };
+					return { error: new LoggingError("disconnected"), canceled: true };
 				}
 				// That said, we rely on submitSystemMessage() that today only works in connected state.
 				// So if we fail here, it either means that RunWhileConnectedCoordinator does not work correctly,
@@ -4807,8 +4807,9 @@ export class ContainerRuntime
 				// otherwise we'll get the wrong sequence number stamped on the summary's .protocol attributes.
 				if (this.deltaManager.lastSequenceNumber !== summaryRefSeqNum) {
 					return {
-						continue: false,
-						error: `lastSequenceNumber changed before uploading to storage. ${this.deltaManager.lastSequenceNumber} !== ${summaryRefSeqNum}`,
+						error: new RetriableSummaryError(
+							`lastSequenceNumber changed before uploading to storage. ${this.deltaManager.lastSequenceNumber} !== ${summaryRefSeqNum}`,
+						),
 					};
 				}
 				assert(
@@ -4818,21 +4819,22 @@ export class ContainerRuntime
 
 				if (lastAckedContext !== this.lastAckedSummaryContext) {
 					return {
-						continue: false,
-						// eslint-disable-next-line @typescript-eslint/no-base-to-string
-						error: `Last summary changed while summarizing. ${this.lastAckedSummaryContext} !== ${lastAckedContext}`,
+						error: new RetriableSummaryError(
+							// eslint-disable-next-line @typescript-eslint/no-base-to-string
+							`Last summary changed while summarizing. ${this.lastAckedSummaryContext} !== ${lastAckedContext}`,
+						),
 					};
 				}
-				return { continue: true };
+				return undefined;
 			};
 
-			let continueResult = checkContinue();
-			if (!continueResult.continue) {
+			let stopReason = getStopReason();
+			if (stopReason !== undefined) {
 				return {
 					stage: "base",
 					referenceSequenceNumber: summaryRefSeqNum,
 					minimumSequenceNumber,
-					error: new RetriableSummaryError(continueResult.error),
+					...stopReason,
 				};
 			}
 
@@ -4923,12 +4925,12 @@ export class ContainerRuntime
 				generateDuration: trace.trace().duration,
 			} as const;
 
-			continueResult = checkContinue();
-			if (!continueResult.continue) {
+			stopReason = getStopReason();
+			if (stopReason !== undefined) {
 				return {
 					stage: "generate",
 					...generateSummaryData,
-					error: new RetriableSummaryError(continueResult.error),
+					...stopReason,
 				};
 			}
 
@@ -4963,12 +4965,12 @@ export class ContainerRuntime
 				uploadDuration: trace.trace().duration,
 			} as const;
 
-			continueResult = checkContinue();
-			if (!continueResult.continue) {
+			stopReason = getStopReason();
+			if (stopReason !== undefined) {
 				return {
 					stage: "upload",
 					...uploadData,
-					error: new RetriableSummaryError(continueResult.error),
+					...stopReason,
 				};
 			}
 

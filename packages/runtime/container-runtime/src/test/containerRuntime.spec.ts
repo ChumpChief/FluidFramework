@@ -3007,6 +3007,29 @@ describe("Runtime", () => {
 				);
 			});
 
+			it("marks cancellation observed at the checkpoint after generating the summary", async () => {
+				const stopped = new Deferred<"summarizerClientDisconnected">();
+				const generateSummary = containerRuntime.summarize.bind(containerRuntime);
+				containerRuntime.summarize = async (options) => {
+					const summary = await generateSummary(options);
+					stopped.resolve("summarizerClientDisconnected");
+					return summary;
+				};
+				const result = await containerRuntime.submitSummary({
+					summaryLogger: createChildLogger(),
+					latestSummaryRefSeqNum: 0,
+					cancellationToken: {
+						get cancelled() {
+							return stopped.isCompleted;
+						},
+						waitCancelled: stopped.promise,
+					},
+				});
+				assert(result.stage === "generate");
+				assert.strictEqual(result.canceled, true);
+				assert.strictEqual(result.error?.message, "disconnected");
+			});
+
 			it("summary fails before generate if there are pending ops", async () => {
 				// Submit an op and yield for it to be flushed from outbox to pending state manager.
 				submitDataStoreOp(containerRuntime, "fakeId", {

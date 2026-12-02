@@ -19,6 +19,7 @@ import type {
 import { Deferred } from "@fluidframework/core-utils/internal";
 import { SummaryType } from "@fluidframework/driver-definitions";
 import {
+	DriverErrorTypes,
 	type IDocumentMessage,
 	type ISummaryAck,
 	type ISummaryNack,
@@ -26,18 +27,29 @@ import {
 	MessageType,
 	type ISequencedDocumentMessage,
 } from "@fluidframework/driver-definitions/internal";
-import { isRuntimeMessage } from "@fluidframework/driver-utils/internal";
-import { MockLogger, mixinMonitoringContext } from "@fluidframework/telemetry-utils/internal";
+import {
+	isRuntimeMessage,
+	NonRetryableError,
+	RetryableError,
+} from "@fluidframework/driver-utils/internal";
+import {
+	LoggingError,
+	MockLogger,
+	mixinMonitoringContext,
+} from "@fluidframework/telemetry-utils/internal";
 import { MockDeltaManager } from "@fluidframework/test-runtime-utils/internal";
 import sinon from "sinon";
 
 import { opSize } from "../../opProperties.js";
 import {
 	type IGeneratedSummaryStats,
+	type IRefreshSummaryAckOptions,
 	type ISummarizeHeuristicData,
+	type ISummarizeResults,
 	type ISummarizerRuntime,
 	type ISummaryCancellationToken,
 	RetriableSummaryError,
+	type SubmitSummaryCallbackResult,
 	type SubmitSummaryResult,
 	SummarizeHeuristicData,
 	SummaryCollection,
@@ -155,12 +167,12 @@ describe("Runtime", () => {
 				await flushPromises();
 			}
 
-			function emitBroadcast(timestamp = Date.now()) {
+			function emitBroadcast(timestamp = Date.now(), clientId = summarizerClientId) {
 				const referenceSequenceNumber = lastRefSeq;
 				lastSummarySeq = ++lastRefSeq;
 				const op = {
 					type: MessageType.Summarize,
-					clientId: summarizerClientId,
+					clientId,
 					referenceSequenceNumber,
 					clientSequenceNumber: ++lastClientSeq,
 					sequenceNumber: lastSummarySeq,
@@ -243,12 +255,14 @@ describe("Runtime", () => {
 				);
 			}
 
-			async function successfulSubmitSummary(): Promise<SubmitSummaryResult> {
+			async function successfulSubmitSummary(broadcast = true): Promise<SubmitSummaryResult> {
 				// emitBroadcast will increment this number
 				const lastRefSeqBefore = lastRefSeq;
 
-				// immediate broadcast
-				emitBroadcast();
+				const clientSequenceNumber = lastClientSeq + 1;
+				if (broadcast) {
+					emitBroadcast();
+				}
 
 				if (shouldDeferGenerateSummary) {
 					deferGenerateSummary = new Deferred<void>();
@@ -267,14 +281,17 @@ describe("Runtime", () => {
 					summaryTree: { type: SummaryType.Tree, tree: {} },
 					summaryStats: emptySummaryStats,
 					handle: "test-handle",
-					clientSequenceNumber: lastClientSeq,
+					clientSequenceNumber,
 				} as const;
 			}
 
 			const startRunningSummarizer = async (
 				disableHeuristics?: boolean,
-				submitSummaryCallback: () => Promise<SubmitSummaryResult> = successfulSubmitSummary,
+				submitSummaryCallback: () => Promise<SubmitSummaryCallbackResult> = successfulSubmitSummary,
 				cancellationToken: ISummaryCancellationToken = neverCancelledSummaryToken,
+				refreshLatestSummary: (
+					options: IRefreshSummaryAckOptions,
+				) => Promise<void> = async () => {},
 			): Promise<void> => {
 				heuristicData = new SummarizeHeuristicData(0, {
 					refSequenceNumber: 0,
@@ -304,7 +321,7 @@ describe("Runtime", () => {
 						}
 						return submitSummaryCallback();
 					},
-					async (options) => {},
+					refreshLatestSummary,
 					heuristicData,
 					summaryCollection,
 					cancellationToken,
@@ -1832,6 +1849,351 @@ describe("Runtime", () => {
 					});
 				}
 
+				function assertSummaryFailureCategories(category: "generic" | "error"): void {
+					const events = mockLogger.events
+						.filter(
+							({ eventName }) =>
+								eventName === "Running:Summarize_cancel" ||
+								eventName === "Running:SummarizeFailed",
+						)
+						.map(({ eventName, category: actualCategory }) => ({
+							eventName,
+							category: actualCategory,
+						}));
+					assert.deepEqual(events, [
+						{ eventName: "Running:Summarize_cancel", category },
+						{ eventName: "Running:SummarizeFailed", category },
+					]);
+				}
+
+				describe("Expected cancellation during submission", () => {
+					let submission: Deferred<SubmitSummaryCallbackResult>;
+					let events: ISummarizeEventProps[];
+					let allAttemptsFailed: number;
+
+					beforeEach(async () => {
+						submission = new Deferred<SubmitSummaryCallbackResult>();
+						events = [];
+						allAttemptsFailed = 0;
+						await startRunningSummarizer(false, async () => submission.promise);
+						summarizer.on("summarize", (event) => events.push(event));
+						summarizer.on("summarizeAllAttemptsFailed", () => {
+							allAttemptsFailed++;
+						});
+					});
+
+					function failWhileOffline(): Error {
+						assert.strictEqual(runCount, 1, "the attempt must already be in progress");
+						const error = new RetryableError(
+							"Lost network during summary",
+							DriverErrorTypes.offlineError,
+							{
+								driverVersion: undefined,
+							},
+						);
+						submission.resolve({
+							stage: "base",
+							referenceSequenceNumber: lastRefSeq,
+							minimumSequenceNumber: 0,
+							error,
+						});
+						return error;
+					}
+
+					async function assertCanceledSubmission(
+						results: ISummarizeResults,
+						error: Error,
+					): Promise<void> {
+						const result = await results.receivedSummaryAckOrNack;
+						assert(!result.success);
+						assert.strictEqual(result.error, error);
+						const submitted = await results.summarySubmitted;
+						assert(!submitted.success);
+						assert.deepEqual(submitted.data, { stage: "base" });
+					}
+
+					function assertReportedCancellation(isLastSummary: boolean): void {
+						assert.strictEqual(events.length, 1);
+						assert.strictEqual(events[0].result, "canceled");
+						assert.strictEqual(events[0].isLastSummary === true, isLastSummary);
+						assert.strictEqual(allAttemptsFailed, 0);
+						assert(
+							!mockLogger.events.some(
+								({ eventName }) => eventName === "Running:Summarize_end",
+							),
+						);
+						assertSummaryFailureCategories("generic");
+					}
+
+					for (const retryOnFailure of [false, true]) {
+						it(`reports offline cancellation on demand (retryOnFailure: ${retryOnFailure})`, async () => {
+							const results = summarizer.summarizeOnDemand({
+								reason: "offline",
+								retryOnFailure,
+							});
+							const error = failWhileOffline();
+							await assertCanceledSubmission(results, error);
+							await summarizer.waitStop(false);
+							assertReportedCancellation(false /* isLastSummary */);
+						});
+					}
+
+					it("reports offline cancellation of the last summary", async () => {
+						await emitNextOp(summaryConfig.minOpsForLastSummaryAttempt);
+						assert.strictEqual(runCount, 0);
+						const stopP = summarizer.waitStop(true);
+						failWhileOffline();
+						await stopP;
+						assertReportedCancellation(true /* isLastSummary */);
+					});
+
+					it("reports cancellation observed at a runtime checkpoint", async () => {
+						const results = summarizer.summarizeOnDemand({ reason: "runtime checkpoint" });
+						assert.strictEqual(runCount, 1, "the attempt must already be in progress");
+						const error = new LoggingError("disconnected");
+						submission.resolve({
+							stage: "base",
+							referenceSequenceNumber: lastRefSeq,
+							minimumSequenceNumber: 0,
+							error,
+							canceled: true,
+						});
+						await assertCanceledSubmission(results, error);
+						await summarizer.waitStop(false);
+						assertReportedCancellation(false /* isLastSummary */);
+					});
+				});
+
+				it("reports clean disposal on the final retry as canceled", async () => {
+					settings = { "Fluid.Summarizer.AttemptsForSubmitFailures": 2 };
+					const submission = new Deferred<SubmitSummaryResult>();
+					await startRunningSummarizer(true, async () =>
+						runCount === 1
+							? {
+									stage: "base",
+									referenceSequenceNumber: lastRefSeq,
+									minimumSequenceNumber: 0,
+									error: new RetriableSummaryError("Retry the first attempt", 0),
+								}
+							: submission.promise,
+					);
+					const firstEventP = getSummarizeEventPromise();
+					const results = summarizer.summarizeOnDemand({
+						reason: "clean disposal",
+						retryOnFailure: true,
+					});
+					const firstEvent = await firstEventP;
+					assert.strictEqual(firstEvent.result, "failure");
+					await flushPromises();
+					assert.strictEqual(runCount, 2, "the final retry must already be in progress");
+					mockLogger.assertMatchAny([
+						{ eventName: "Running:Summarize_cancel", category: "error" },
+					]);
+					const finalEventP = getSummarizeEventPromise();
+					const error = new RetryableError(
+						"Client closing delta connection",
+						DriverErrorTypes.genericNetworkError,
+						{
+							driverVersion: undefined,
+							isCleanDeltaConnectionDisposal: true,
+						},
+					);
+					submission.resolve({
+						stage: "base",
+						referenceSequenceNumber: lastRefSeq,
+						minimumSequenceNumber: 0,
+						error,
+					});
+					const result = await results.receivedSummaryAckOrNack;
+					assert(!result.success);
+					assert.strictEqual(result.error, error);
+					const finalEvent = await finalEventP;
+					assert.strictEqual(finalEvent.result, "canceled");
+					assertSummaryFailureCategories("generic");
+					assertRunCounts(2, 0, undefined, 1);
+				});
+
+				for (const [label, createError] of [
+					[
+						"authorization",
+						() =>
+							new NonRetryableError("Not authorized", DriverErrorTypes.authorizationError, {
+								driverVersion: undefined,
+							}),
+					],
+					[
+						"token",
+						() =>
+							new RetryableError("Failed to get token", DriverErrorTypes.fetchTokenError, {
+								driverVersion: undefined,
+							}),
+					],
+					["consistency", () => new RetriableSummaryError("Summary state inconsistent")],
+					["unmarked disconnect", () => new LoggingError("disconnected")],
+					[
+						"unknown",
+						() =>
+							new RetryableError(
+								"Client closing delta connection",
+								DriverErrorTypes.genericNetworkError,
+								{ driverVersion: undefined },
+							),
+					],
+				] as const) {
+					it(`reports an in-flight ${label} failure even when disconnected`, async () => {
+						const submission = new Deferred<SubmitSummaryResult>();
+						const disconnected = new Deferred<"summarizerClientDisconnected">();
+						await startRunningSummarizer(true, async () => submission.promise, {
+							get cancelled() {
+								return disconnected.isCompleted;
+							},
+							waitCancelled: disconnected.promise,
+						});
+						const eventP = getSummarizeEventPromise();
+						const results = summarizer.summarizeOnDemand({
+							reason: label,
+							retryOnFailure: true,
+						});
+						assert.strictEqual(runCount, 1);
+						disconnected.resolve("summarizerClientDisconnected");
+						const error = createError();
+						submission.resolve({
+							stage: "base",
+							referenceSequenceNumber: lastRefSeq,
+							minimumSequenceNumber: 0,
+							error,
+						});
+
+						const result = await results.receivedSummaryAckOrNack;
+						assert(!result.success);
+						assert.strictEqual(result.error, error);
+						const event = await eventP;
+						assert.strictEqual(event.result, "failure");
+						assertSummaryFailureCategories("error");
+					});
+				}
+
+				for (const waitFor of ["broadcast", "ack"] as const) {
+					it(`reports disconnect while waiting for ${waitFor} and preserves completed milestones`, async () => {
+						const disconnected = new Deferred<"summarizerClientDisconnected">();
+						await startRunningSummarizer(
+							true,
+							async () => successfulSubmitSummary(waitFor === "ack"),
+							{
+								get cancelled() {
+									return disconnected.isCompleted;
+								},
+								waitCancelled: disconnected.promise,
+							},
+						);
+						const eventP = getSummarizeEventPromise();
+						const results = summarizer.summarizeOnDemand({
+							reason: `disconnect before ${waitFor}`,
+						});
+						const submitted = await results.summarySubmitted;
+						assert(submitted.success);
+						const broadcast =
+							waitFor === "ack" ? await results.summaryOpBroadcasted : undefined;
+						await flushPromises();
+						disconnected.resolve("summarizerClientDisconnected");
+						const result = await results.receivedSummaryAckOrNack;
+						assert(!result.success);
+						assert.strictEqual(await results.summarySubmitted, submitted);
+						const broadcastResult = await results.summaryOpBroadcasted;
+						assert.strictEqual(broadcastResult.success, waitFor === "ack");
+						if (broadcast !== undefined) {
+							assert.strictEqual(broadcastResult, broadcast);
+						}
+						const event = await eventP;
+						assert.strictEqual(event.result, "canceled");
+						assertSummaryFailureCategories("generic");
+					});
+				}
+
+				it("reports a failed attempt and successful final retry exactly once each", async () => {
+					await startRunningSummarizer(true);
+					const outcomes: ISummarizeEventProps["result"][] = [];
+					const allAttemptsFailed = sinon.spy();
+					summarizer.on("summarize", ({ result }) => outcomes.push(result));
+					summarizer.on("summarizeAllAttemptsFailed", allAttemptsFailed);
+					const results = summarizer.summarizeOnDemand({
+						reason: "retry after nack",
+						retryOnFailure: true,
+					});
+					await emitNack(0);
+					assert.deepEqual(outcomes, ["failure"]);
+					assertRunCounts(2, 0);
+					await emitAck();
+					const acknowledgement = await results.receivedSummaryAckOrNack;
+					assert(acknowledgement.success);
+					await summarizer.waitStop(false);
+					assert.deepEqual(outcomes, ["failure", "success"]);
+					assert.strictEqual(allAttemptsFailed.callCount, 0);
+					mockLogger.assertMatchNone([{ eventName: "Running:SummarizeFailed" }]);
+				});
+
+				it("waits for the active attempt's ack refresh before shutdown completes", async () => {
+					const refresh = new Deferred<void>();
+					const refreshLatestSummary = sinon.spy(async () => refresh.promise);
+					await startRunningSummarizer(
+						false,
+						successfulSubmitSummary,
+						neverCancelledSummaryToken,
+						refreshLatestSummary,
+					);
+					await emitNextOp(summaryConfig.minOpsForLastSummaryAttempt);
+					const completed = sinon.spy();
+					summarizer.on("summarize", completed);
+					const results = summarizer.summarizeOnDemand({ reason: "refresh before shutdown" });
+					await emitAck();
+					assert.strictEqual(refreshLatestSummary.callCount, 1);
+					assert.strictEqual(completed.callCount, 0);
+					assert.throws(
+						() => summarizer.summarizeOnDemand({ reason: "overlapping refresh" }),
+						/already-running summarizer/,
+					);
+					const stopped = sinon.spy();
+					const stopP = summarizer.waitStop(true).then(() => {
+						stopped();
+					});
+					await flushPromises();
+					assert.strictEqual(stopped.callCount, 0);
+					assertRunCounts(1, 0, "shutdown cannot start a final summary during refresh");
+					refresh.resolve();
+					await stopP;
+					const result = await results.receivedSummaryAckOrNack;
+					assert(result.success);
+					assert.strictEqual(completed.callCount, 1);
+					assertRunCounts(1, 0);
+				});
+
+				it("serializes external ack refresh against summary generation", async () => {
+					const refresh = new Deferred<void>();
+					const refreshLatestSummary = sinon.spy(async () => refresh.promise);
+					await startRunningSummarizer(
+						true,
+						successfulSubmitSummary,
+						neverCancelledSummaryToken,
+						refreshLatestSummary,
+					);
+					await emitNextOp();
+					emitBroadcast(Date.now(), "external");
+					await emitAck();
+					assert.strictEqual(refreshLatestSummary.callCount, 1);
+					assert.throws(
+						() => summarizer.summarizeOnDemand({ reason: "external ack is refreshing" }),
+						/already-running summarizer/,
+					);
+					assertRunCounts(0, 0);
+					refresh.resolve();
+					await flushPromises();
+					const results = summarizer.summarizeOnDemand({ reason: "external ack refreshed" });
+					await emitAck();
+					const result = await results.receivedSummaryAckOrNack;
+					assert(result.success);
+					assertRunCounts(1, 0);
+				});
+
 				it("should emit summarize event with success result", async () => {
 					await startRunningSummarizer();
 					const summarizePromiseP = getSummarizeEventPromise();
@@ -1843,10 +2205,13 @@ describe("Runtime", () => {
 					assert.strictEqual(eventProps.result, "success");
 					assert.strictEqual(eventProps.currentAttempt, 1);
 					assert.strictEqual(eventProps.maxAttempts, defaultMaxAttempts);
+					mockLogger.assertMatchNone([{ eventName: "Running:SummarizeFailed" }]);
 				});
 
 				it("should emit summarize event with failed result", async () => {
 					await startRunningSummarizer();
+					const allAttemptsFailed = sinon.spy();
+					summarizer.on("summarizeAllAttemptsFailed", allAttemptsFailed);
 					const summarizePromiseP = getSummarizeEventPromise();
 
 					await emitNextOp(summaryConfig.maxOps + 1);
@@ -1857,6 +2222,9 @@ describe("Runtime", () => {
 					assert.strictEqual(eventProps.result, "failure");
 					assert.strictEqual(eventProps.currentAttempt, 1);
 					assert.strictEqual(eventProps.maxAttempts, defaultMaxAttempts);
+					await summarizer.waitStop(false);
+					assert.strictEqual(allAttemptsFailed.callCount, 1);
+					assertSummaryFailureCategories("error");
 				});
 
 				it("should emit summarize event with canceled result", async () => {

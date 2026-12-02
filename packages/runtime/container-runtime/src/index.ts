@@ -84,6 +84,7 @@ export {
 	type ISummarizerRuntime,
 	type ISummarizingWarning,
 	type IUploadSummaryResult,
+	type SubmitSummaryCallbackResult,
 	type SubmitSummaryResult,
 	type SummarizeResultPart,
 	type IClientSummaryWatcher,

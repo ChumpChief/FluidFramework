@@ -22,6 +22,7 @@ export {
 	type ISummarizerInternalsProvider,
 	type ISummarizerRuntime,
 	type ISummaryCancellationToken,
+	type SubmitSummaryCallbackResult,
 	type SubmitSummaryResult,
 	type IBaseSummarizeResult,
 	type ICancellationToken,

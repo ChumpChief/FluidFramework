@@ -22,10 +22,10 @@ import type {
 	IRetriableFailureError,
 	ISubmitSummaryOptions,
 	ISummarizeHeuristicData,
+	ISummarizerInternalsProvider,
 	// eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
 	SubmitSummaryFailureData,
-	// eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
-	SubmitSummaryResult,
+	SubmitSummaryCallbackResult,
 	SummaryGeneratorTelemetry,
 } from "../summarizerTypes.js";
 import {
@@ -45,6 +45,53 @@ import type { INackSummaryResult, ISummarizeResults } from "./summaryResultTypes
 const maxSummarizeTimeoutTime = 20000; // 20 sec
 const maxSummarizeTimeoutCount = 5; // Double and resend 5 times
 
+/** The internal reporting outcome of an attempt. A canceled attempt still fails any pending milestones. */
+export type SummaryAttemptOutcome =
+	| { result: "success" }
+	| {
+			result: "failure" | "canceled";
+			// eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
+			error: IRetriableFailureError;
+			failureMessage: string;
+			summaryNack: boolean;
+	  };
+
+export interface SummaryAttempt {
+	// eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
+	readonly results: ISummarizeResults;
+	// TODO(AB#88250): Once ISummarizeResults is internal, consider putting the final attempt outcome
+	// alongside the existing data in receivedSummaryAckOrNack. Then SummaryGenerator.summarize()
+	// could return ISummarizeResults directly, and RunningSummarizer could await
+	// receivedSummaryAckOrNack for reporting without a separate completion promise.
+	readonly completion: Promise<SummaryAttemptOutcome>;
+}
+
+/** Recognizes a summary step that stopped due to cancellation or a known disconnect cause. */
+function shouldReportAsCancellation(error: unknown, observedCancellation: boolean): boolean {
+	if (observedCancellation) {
+		return true;
+	}
+	if (!isFluidError(error)) {
+		return false;
+	}
+
+	// These driver errors can arrive before the cancellation token is notified.
+	switch (error.errorType) {
+		case DriverErrorTypes.offlineError: {
+			return true;
+		}
+		case DriverErrorTypes.genericNetworkError: {
+			return (
+				"isCleanDeltaConnectionDisposal" in error &&
+				error.isCleanDeltaConnectionDisposal === true
+			);
+		}
+		default: {
+			return false;
+		}
+	}
+}
+
 /**
  * This class generates and tracks a summary attempt.
  */
@@ -54,10 +101,7 @@ export class SummaryGenerator extends TypedEventEmitter<ISummarizerEvents> {
 	constructor(
 		private readonly pendingAckTimer: IPromiseTimer,
 		private readonly heuristicData: ISummarizeHeuristicData,
-		private readonly submitSummaryCallback: (
-			options: ISubmitSummaryOptions,
-			// eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
-		) => Promise<SubmitSummaryResult>,
+		private readonly submitSummaryCallback: ISummarizerInternalsProvider["submitSummary"],
 		private readonly successfulSummaryCallback: () => void,
 		private readonly refreshLatestSummaryCallback: (
 			options: IRefreshSummaryAckOptions,
@@ -74,31 +118,31 @@ export class SummaryGenerator extends TypedEventEmitter<ISummarizerEvents> {
 
 	/**
 	 * Generates summary and listens for broadcast and ack/nack.
-	 * Returns true for ack, false for nack, and undefined for failure or timeout.
+	 * Returns the staged results and the outcome used for reporting the attempt.
 	 * @param summaryOptions - options controlling how the summary is generated or submitted.
 	 * @param resultsBuilder - optional, result builder to use to build pass or fail result.
 	 */
 	public summarize(
 		summaryOptions: ISubmitSummaryOptions,
 		resultsBuilder = new SummarizeResultBuilder(),
-		// eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
-	): ISummarizeResults {
-		this.summarizeCore(summaryOptions, resultsBuilder).catch(
+	): SummaryAttempt {
+		const completion = this.summarizeCore(summaryOptions, resultsBuilder).catch(
 			// eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
-			(error: IRetriableFailureError) => {
+			(error: IRetriableFailureError): SummaryAttemptOutcome => {
 				const message = "UnexpectedSummarizeError";
 				summaryOptions.summaryLogger.sendErrorEvent({ eventName: message }, error);
 				resultsBuilder.fail(message, error);
+				return { result: "failure", error, failureMessage: message, summaryNack: false };
 			},
 		);
 
-		return resultsBuilder.build();
+		return { results: resultsBuilder.build(), completion };
 	}
 
 	private async summarizeCore(
 		submitSummaryOptions: ISubmitSummaryOptions,
 		resultsBuilder: SummarizeResultBuilder,
-	): Promise<void> {
+	): Promise<SummaryAttemptOutcome> {
 		const {
 			summaryLogger,
 			cancellationToken,
@@ -133,8 +177,7 @@ export class SummaryGenerator extends TypedEventEmitter<ISummarizerEvents> {
 			{ start: true, end: true, cancel: "generic" },
 		);
 
-		// eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
-		let summaryData: SubmitSummaryResult | undefined;
+		let summaryData: SubmitSummaryCallbackResult | undefined;
 
 		/**
 		 * Summarization can fail during submit, during op broadcast or during nack.
@@ -147,31 +190,37 @@ export class SummaryGenerator extends TypedEventEmitter<ISummarizerEvents> {
 			error: IRetriableFailureError,
 			properties?: SummaryGeneratorTelemetry,
 			// eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
-			submitFailureResult?: SubmitSummaryFailureData,
+			submitFailureResult?: SubmitSummaryFailureData & { canceled?: true },
 			// eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
 			nackSummaryResult?: INackSummaryResult,
-		): void => {
-			// Report any failure as an error unless it was due to cancellation (like "disconnected" error)
-			// If failure happened on upload, we may not yet realized that socket disconnected, so check
-			// offlineError too.
-			const category =
-				cancellationToken.cancelled ||
-				(isFluidError(error) && error?.errorType === DriverErrorTypes.offlineError)
-					? "generic"
-					: "error";
-
-			const reason = getFailMessage(errorCode);
+		): SummaryAttemptOutcome => {
+			const observedCancellation =
+				errorCode === "disconnect" || submitFailureResult?.canceled === true;
+			const outcome = {
+				result: shouldReportAsCancellation(error, observedCancellation)
+					? "canceled"
+					: "failure",
+				error,
+				failureMessage: getFailMessage(errorCode),
+				summaryNack: nackSummaryResult !== undefined,
+			} satisfies SummaryAttemptOutcome;
 			summarizeEvent.cancel(
 				{
 					...properties,
-					reason,
-					category,
+					reason: outcome.failureMessage,
+					category: outcome.result === "canceled" ? "generic" : "error",
 					retryAfterSeconds: error.retryAfterSeconds,
 				},
 				error,
 			); // disconnect & summaryAckTimeout do not have proper error.
 
-			resultsBuilder.fail(reason, error, submitFailureResult, nackSummaryResult);
+			resultsBuilder.fail(
+				outcome.failureMessage,
+				error,
+				submitFailureResult === undefined ? undefined : { stage: submitFailureResult.stage },
+				nackSummaryResult,
+			);
+			return outcome;
 		};
 
 		// Wait to generate and send summary
@@ -204,9 +253,7 @@ export class SummaryGenerator extends TypedEventEmitter<ISummarizerEvents> {
 				const errorCode: SummarizeErrorCode = "submitSummaryFailure";
 				const retriableError =
 					summaryData.error ?? new RetriableSummaryError(getFailMessage(errorCode));
-				return summaryFail(errorCode, retriableError, summarizeTelemetryProps, {
-					stage: summaryData.stage,
-				});
+				return summaryFail(errorCode, retriableError, summarizeTelemetryProps, summaryData);
 			}
 
 			/**
@@ -359,6 +406,7 @@ export class SummaryGenerator extends TypedEventEmitter<ISummarizerEvents> {
 						ackNackDuration,
 					},
 				});
+				return { result: "success" };
 			} else {
 				// Check for retryDelay in summaryNack response.
 				assert(ackNackOp.type === MessageType.SummaryNack, 0x274 /* "type check" */);
@@ -394,8 +442,7 @@ export class SummaryGenerator extends TypedEventEmitter<ISummarizerEvents> {
 	}
 
 	private addSummaryDataToTelemetryProps(
-		// eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
-		summaryData: SubmitSummaryResult,
+		summaryData: SubmitSummaryCallbackResult,
 		initialProps: SummaryGeneratorTelemetry,
 	): SummaryGeneratorTelemetry {
 		switch (summaryData.stage) {

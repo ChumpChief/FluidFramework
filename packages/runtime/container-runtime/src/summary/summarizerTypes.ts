@@ -91,7 +91,7 @@ export interface ISummarizerInternalsProvider {
 	/**
 	 * Encapsulates the work to walk the internals of the running container to generate a summary
 	 */
-	submitSummary(options: ISubmitSummaryOptions): Promise<SubmitSummaryResult>;
+	submitSummary(options: ISubmitSummaryOptions): Promise<SubmitSummaryCallbackResult>;
 
 	/**
 	 * Callback whenever a new SummaryAck is received, to update internal tracking state
@@ -374,6 +374,25 @@ export type SubmitSummaryResult =
 	| IGenerateSummaryTreeResult
 	| IUploadSummaryResult
 	| ISubmitSummaryOpResult;
+
+/**
+ * Result returned by the runtime's submission callback.
+ * It reuses the `"submit"` variant of `SubmitSummaryResult` unchanged and adds the cancellation marker only to the other variants.
+ * This preserves the legacy result shape: the generator consumes the marker before resolving the caller-facing promises.
+ *
+ * TODO(AB#88250): Once `SubmitSummaryResult` is internal, consider adding the marker directly to its non-`"submit"` variants
+ * and using `SubmitSummaryResult` for the callback as well, so this separate type can be removed.
+ *
+ * @internal
+ */
+export type SubmitSummaryCallbackResult =
+	// eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
+	| ISubmitSummaryOpResult
+	// eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
+	| (Exclude<SubmitSummaryResult, { stage: "submit" }> & {
+			/** Present when the submission step stopped because it observed cancellation. */
+			readonly canceled?: true;
+	  });
 
 /**
  * The stages of Summarize, used to describe how far progress succeeded in case of a failure at a later stage.

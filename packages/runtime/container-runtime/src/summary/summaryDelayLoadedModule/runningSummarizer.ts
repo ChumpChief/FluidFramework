@@ -7,7 +7,6 @@ import { TypedEventEmitter } from "@fluid-internal/client-utils";
 import type {
 	ISummarizeEventProps,
 	ISummarizerEvents,
-	ISummarizerObservabilityProps,
 	SummarizerStopReason,
 } from "@fluidframework/container-runtime-definitions/internal";
 import type { IDisposable, ITelemetryBaseLogger } from "@fluidframework/core-interfaces";
@@ -37,6 +36,7 @@ import type {
 	ISubmitSummaryOptions,
 	ISummarizeHeuristicData,
 	ISummarizeHeuristicRunner,
+	ISummarizerInternalsProvider,
 	// eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
 	ISummarizeOptions,
 	ISummarizerRuntime,
@@ -44,8 +44,6 @@ import type {
 	ISummarizeTelemetryProperties,
 	ISummaryCancellationToken,
 	ISummaryConfiguration,
-	// eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
-	SubmitSummaryResult,
 } from "../summarizerTypes.js";
 import { raceTimer, RetriableSummaryError, type SummarizeReason } from "../summarizerUtils.js";
 import type {
@@ -59,7 +57,11 @@ import type {
 
 import { defaultMaxAttempts, defaultMaxAttemptsForSubmitFailures } from "./summarizer.js";
 import { SummarizeHeuristicRunner } from "./summarizerHeuristics.js";
-import { SummaryGenerator } from "./summaryGenerator.js";
+import {
+	type SummaryAttempt,
+	type SummaryAttemptOutcome,
+	SummaryGenerator,
+} from "./summaryGenerator.js";
 import { SummarizeResultBuilder } from "./summaryResultBuilder.js";
 // eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
 import type { EnqueueSummarizeResult, ISummarizeResults } from "./summaryResultTypes.js";
@@ -83,8 +85,7 @@ export class RunningSummarizer
 		summaryWatcher: IClientSummaryWatcher,
 		configuration: ISummaryConfiguration,
 
-		// eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
-		submitSummaryCallback: (options: ISubmitSummaryOptions) => Promise<SubmitSummaryResult>,
+		submitSummaryCallback: ISummarizerInternalsProvider["submitSummary"],
 
 		refreshLatestSummaryAckCallback: (options: IRefreshSummaryAckOptions) => Promise<void>,
 		heuristicData: ISummarizeHeuristicData,
@@ -184,10 +185,7 @@ export class RunningSummarizer
 		// eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
 		private readonly summaryWatcher: IClientSummaryWatcher,
 		private readonly configuration: ISummaryConfiguration,
-		private readonly submitSummaryCallback: (
-			options: ISubmitSummaryOptions,
-			// eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
-		) => Promise<SubmitSummaryResult>,
+		private readonly submitSummaryCallback: ISummarizerInternalsProvider["submitSummary"],
 		private readonly refreshLatestSummaryAckCallback: (
 			options: IRefreshSummaryAckOptions,
 		) => Promise<void>,
@@ -612,7 +610,6 @@ export class RunningSummarizer
 	 * Runs single summarize attempt
 	 * @param summarizeProps - props to log with each telemetry event associated with this attempt
 	 * @param options - summary options
-	 * @param cancellationToken - cancellation token to use to be able to cancel this summary, if needed
 	 * @param resultsBuilder - optional, result builder to use.
 	 * @param isLastSummary - optional, is the call to this method for a last summary when shutting down the summarizer?
 	 * @returns ISummarizeResult - result of running a summary.
@@ -641,48 +638,27 @@ export class RunningSummarizer
 					cancellationToken: this.cancellationToken,
 					latestSummaryRefSeqNum: this.heuristicData.lastSuccessfulSummary.refSequenceNumber,
 				};
-				const summarizeResult = this.generator.summarize(summaryOptions, resultsBuilder);
-				// ensure we wait till the end of the process
-				const result = await summarizeResult.receivedSummaryAckOrNack;
-
-				if (result.success) {
-					this.emit("summarize", {
-						result: "success",
-						currentAttempt: 1,
-						maxAttempts: 1,
-						numUnsummarizedRuntimeOps: this.heuristicData.numRuntimeOps,
-						numUnsummarizedNonRuntimeOps: this.heuristicData.numNonRuntimeOps,
-						isLastSummary,
-					});
+				const { completion } = this.generator.summarize(summaryOptions, resultsBuilder);
+				const outcome = await completion;
+				this.emitAttemptResult(outcome, { currentAttempt: 1, maxAttempts: 1, isLastSummary });
+				if (outcome.result === "success") {
 					this.lastSummarizeFailureEventProps = undefined;
-				} else {
-					this.emit("summarize", {
-						result: "failure",
-						currentAttempt: 1,
-						maxAttempts: 1,
-						error: result.error,
-						failureMessage: result.message,
-						numUnsummarizedRuntimeOps: this.heuristicData.numRuntimeOps,
-						numUnsummarizedNonRuntimeOps: this.heuristicData.numNonRuntimeOps,
-						isLastSummary,
-					});
-					summaryLogger.sendErrorEvent(
-						{
-							eventName: "SummarizeFailed",
-							maxAttempts: 1,
-							summaryAttempts: 1,
-							isLastSummary,
-						},
-						result.error,
-					);
-					if (isLastSummary) {
-						this.lastSummarizeFailureEventProps = {
-							currentAttempt: (this.lastSummarizeFailureEventProps?.currentAttempt ?? 0) + 1,
-							maxAttempts: (this.lastSummarizeFailureEventProps?.currentAttempt ?? 0) + 1,
-							error: result.error,
-							failureMessage: result.message,
-						};
-					}
+					return;
+				}
+				this.logUnsuccessfulAttempt(outcome, summaryLogger, {
+					summaryAttempts: 1,
+					maxAttempts: 1,
+					isLastSummary,
+				});
+				if (isLastSummary && outcome.result === "failure") {
+					// Append a failed shutdown attempt to any previous failures.
+					const attempts = (this.lastSummarizeFailureEventProps?.currentAttempt ?? 0) + 1;
+					this.lastSummarizeFailureEventProps = {
+						currentAttempt: attempts,
+						maxAttempts: attempts,
+						error: outcome.error,
+						failureMessage: outcome.failureMessage,
+					};
 				}
 			},
 			() => {
@@ -696,6 +672,41 @@ export class RunningSummarizer
 		});
 
 		return resultsBuilder.build();
+	}
+
+	private emitAttemptResult(
+		outcome: SummaryAttemptOutcome | { result: "canceled" },
+		attempt: Pick<ISummarizeEventProps, "currentAttempt" | "maxAttempts" | "isLastSummary">,
+	): void {
+		this.emit("summarize", {
+			...attempt,
+			result: outcome.result,
+			...("error" in outcome
+				? { error: outcome.error, failureMessage: outcome.failureMessage }
+				: {}),
+			numUnsummarizedRuntimeOps: this.heuristicData.numRuntimeOps,
+			numUnsummarizedNonRuntimeOps: this.heuristicData.numNonRuntimeOps,
+		});
+	}
+
+	private logUnsuccessfulAttempt(
+		outcome: Exclude<SummaryAttemptOutcome, { result: "success" }>,
+		summaryLogger: TelemetryLoggerExt,
+		properties: {
+			summaryAttempts: number;
+			maxAttempts: number;
+			isLastSummary: boolean;
+			summarizeReason?: SummarizeReason;
+		},
+	): void {
+		summaryLogger.sendTelemetryEvent(
+			{
+				...properties,
+				eventName: "SummarizeFailed",
+				category: outcome.result === "canceled" ? "generic" : "error",
+			},
+			outcome.error,
+		);
 	}
 
 	/**
@@ -743,8 +754,7 @@ export class RunningSummarizer
 			finalAttempt: boolean,
 		): {
 			summarizeProps: ISummarizeTelemetryProperties;
-			// eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
-			summarizeResult: ISummarizeResults;
+			attempt: SummaryAttempt;
 		} => {
 			// eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
 			const attemptSummarizeOptions: ISummarizeOptions = {
@@ -768,8 +778,7 @@ export class RunningSummarizer
 				finalAttempt,
 				latestSummaryRefSeqNum: this.heuristicData.lastSuccessfulSummary.refSequenceNumber,
 			};
-			const summarizeResult = this.generator.summarize(summaryOptions);
-			return { summarizeProps, summarizeResult };
+			return { summarizeProps, attempt: this.generator.summarize(summaryOptions) };
 		};
 
 		// The max number of attempts are based on the stage at which summarization failed. If it fails before it is
@@ -783,31 +792,47 @@ export class RunningSummarizer
 		// happen irrespective of the value of `defaultMaxAttempts`.
 		let maxAttempts = defaultMaxAttempts;
 		let currentAttempt = 0;
-		let retryAfterSeconds: number | undefined;
-		let done = false;
-		let status: "success" | "failure" | "canceled" = "success";
 		// eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
 		let results: ISummarizeResults | undefined;
-		// eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
-		let error: IRetriableFailureError | undefined;
-		let failureMessage: string | undefined;
+		const finishRetrySequence = (outcome: SummaryAttemptOutcome): void => {
+			this.emitAttemptResult(outcome, { currentAttempt, maxAttempts });
+			if (outcome.result === "success") {
+				return;
+			}
+			this.logUnsuccessfulAttempt(outcome, this.mc.logger, {
+				summaryAttempts: currentAttempt,
+				maxAttempts,
+				summarizeReason: reason,
+				isLastSummary: reason === "lastSummary",
+			});
+			if (outcome.result === "failure") {
+				this.lastSummarizeFailureEventProps = {
+					currentAttempt,
+					maxAttempts,
+					error: outcome.error,
+					failureMessage: outcome.failureMessage,
+				};
+			}
+			// Both failures and cancellations end an exhausted retry sequence with the same stop reason.
+			this.stopSummarizerCallback("failToSummarize");
+		};
+
 		do {
 			currentAttempt++;
 			if (this.cancellationToken.cancelled) {
-				status = "canceled";
-				done = true;
-				break;
+				this.emitAttemptResult({ result: "canceled" }, { currentAttempt, maxAttempts });
+				return results;
 			}
 
-			const attemptResult = attemptSummarize(currentAttempt, false /* finalAttempt */);
-			results = attemptResult.summarizeResult;
-
-			// Ack / nack is the final step, so if it succeeds we're done.
-			const ackNackResult = await results.receivedSummaryAckOrNack;
-			if (ackNackResult.success) {
-				status = "success";
-				done = true;
-				break;
+			const { attempt, summarizeProps } = attemptSummarize(
+				currentAttempt,
+				false /* finalAttempt */,
+			);
+			results = attempt.results;
+			const outcome = await attempt.completion;
+			if (outcome.result === "success") {
+				this.emitAttemptResult(outcome, { currentAttempt, maxAttempts });
+				return results;
 			}
 
 			// Update max attempts from the failure result.
@@ -818,96 +843,32 @@ export class RunningSummarizer
 				? defaultMaxAttempts
 				: this.maxAttemptsForSubmitFailures;
 
-			// Emit "summarize" event for this failed attempt.
-			status = "failure";
-			error = ackNackResult.error;
-			failureMessage = ackNackResult.message;
-			retryAfterSeconds = error.retryAfterSeconds;
-			const eventProps: ISummarizeEventProps & ISummarizerObservabilityProps = {
-				result: status,
-				currentAttempt,
-				maxAttempts,
-				error,
-				failureMessage,
-				numUnsummarizedRuntimeOps: this.heuristicData.numRuntimeOps,
-				numUnsummarizedNonRuntimeOps: this.heuristicData.numNonRuntimeOps,
-			};
-			this.emit("summarize", eventProps);
-
-			// Break if the failure doesn't have "retryAfterSeconds" or we are one less from max number of attempts.
-			// Note that the final attempt if "retryAfterSeconds" does exist happens outside of the do..while loop.
-			if (retryAfterSeconds === undefined || currentAttempt >= maxAttempts - 1) {
-				done = true;
+			const retryAfterSeconds = outcome.error.retryAfterSeconds;
+			if (retryAfterSeconds === undefined) {
+				finishRetrySequence(outcome);
+				return results;
 			}
+			this.emitAttemptResult(outcome, { currentAttempt, maxAttempts });
 
-			// If the failure has "retryAfterSeconds", add a delay of that time before starting the next attempt.
-			if (retryAfterSeconds !== undefined && retryAfterSeconds > 0) {
+			if (retryAfterSeconds > 0) {
 				this.mc.logger.sendPerformanceEvent({
 					eventName: "SummarizeAttemptDelay",
 					duration: retryAfterSeconds * 1000,
-					summaryNackDelay: ackNackResult.data !== undefined, // This will only be defined only for nack failures.
+					summaryNackDelay: outcome.summaryNack,
 					stage: submitSummaryResult.data?.stage,
-					...attemptResult.summarizeProps,
+					...summarizeProps,
 				});
 				await delay(retryAfterSeconds * 1000);
 			}
-		} while (!done);
+		} while (currentAttempt < maxAttempts - 1);
 
-		// If the attempt was successful, emit "summarize" event and return. A failed attempt may be retried below.
-		if (status !== "failure") {
-			this.emit("summarize", {
-				result: status,
-				currentAttempt,
-				maxAttempts,
-				numUnsummarizedRuntimeOps: this.heuristicData.numRuntimeOps,
-				numUnsummarizedNonRuntimeOps: this.heuristicData.numNonRuntimeOps,
-			});
-			return results;
-		}
-
-		// If summarization wasn't successful above and the failure contains "retryAfterSeconds", perform one last
-		// attempt. This gives a chance to the runtime to perform additional steps in the last attempt.
-		if (retryAfterSeconds !== undefined) {
-			const { summarizeResult } = attemptSummarize(++currentAttempt, true /* finalAttempt */);
-			// Ack / nack is the final step, so if it succeeds we're done.
-			const ackNackResult = await summarizeResult.receivedSummaryAckOrNack;
-			status = ackNackResult.success ? "success" : "failure";
-			error = ackNackResult.success ? undefined : ackNackResult.error;
-			failureMessage = ackNackResult.success ? undefined : ackNackResult.message;
-			const eventProps: ISummarizeEventProps & ISummarizerObservabilityProps = {
-				result: status,
-				currentAttempt,
-				maxAttempts,
-				error,
-				failureMessage,
-				numUnsummarizedRuntimeOps: this.heuristicData.numRuntimeOps,
-				numUnsummarizedNonRuntimeOps: this.heuristicData.numNonRuntimeOps,
-			};
-			this.emit("summarize", eventProps);
-			results = summarizeResult;
-		}
-
-		// If summarization is still unsuccessful, stop the summarizer.
-		if (status === "failure") {
-			this.mc.logger.sendErrorEvent(
-				{
-					eventName: "SummarizeFailed",
-					maxAttempts,
-					summaryAttempts: currentAttempt,
-					summarizeReason: reason,
-					isLastSummary: reason === "lastSummary",
-				},
-				error,
-			);
-			this.lastSummarizeFailureEventProps = {
-				currentAttempt,
-				maxAttempts,
-				error,
-				failureMessage,
-			};
-			this.stopSummarizerCallback("failToSummarize");
-		}
-		return results;
+		// Reserve the last retry for a final attempt so the runtime can perform additional steps.
+		const { attempt: lastAttempt } = attemptSummarize(
+			++currentAttempt,
+			true /* finalAttempt */,
+		);
+		finishRetrySequence(await lastAttempt.completion);
+		return lastAttempt.results;
 	}
 
 	/**
@@ -919,15 +880,14 @@ export class RunningSummarizer
 		resultsBuilder: SummarizeResultBuilder,
 		// eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
 		summarizeOptions: ISummarizeOptions = {},
-		// eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
-	): Promise<ISummarizeResults> {
+	): Promise<void> {
 		const results = await this.trySummarizeWithRetries(reason, summarizeOptions);
 		if (results === undefined) {
 			resultsBuilder.fail(
 				"Summarization was canceled",
 				new RetriableSummaryError("Summarization was canceled"),
 			);
-			return resultsBuilder.build();
+			return;
 		}
 		const submitResult = await results.summarySubmitted;
 		const summaryOpBroadcastedResult = await results.summaryOpBroadcasted;
@@ -935,7 +895,6 @@ export class RunningSummarizer
 		resultsBuilder.summarySubmitted.resolve(submitResult);
 		resultsBuilder.summaryOpBroadcasted.resolve(summaryOpBroadcastedResult);
 		resultsBuilder.receivedSummaryAckOrNack.resolve(ackNackResult);
-		return resultsBuilder.build();
 	}
 
 	/**
