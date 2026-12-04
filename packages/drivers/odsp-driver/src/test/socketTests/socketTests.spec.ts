@@ -5,7 +5,7 @@
 
 import { strict as assert } from "node:assert";
 
-import type { IClient } from "@fluidframework/driver-definitions";
+import { type IClient, SummaryType } from "@fluidframework/driver-definitions";
 import {
 	DriverErrorTypes,
 	type IAnyDriverError,
@@ -13,23 +13,27 @@ import {
 import { createOdspNetworkError } from "@fluidframework/odsp-doclib-utils/internal";
 import {
 	type IOdspResolvedUrl,
+	type ISocketStorageDiscovery,
 	OdspErrorTypes,
 } from "@fluidframework/odsp-driver-definitions/internal";
 import type { TelemetryLoggerExt } from "@fluidframework/telemetry-utils/internal";
 import { MockLogger, isFluidError } from "@fluidframework/telemetry-utils/internal";
 import type { ITelemetryLoggerExt } from "@fluidframework/telemetry-utils/legacy";
-import { type SinonStub, spy, stub } from "sinon";
+import { createSandbox, type SinonStub, spy, stub } from "sinon";
 import type { Socket } from "socket.io-client";
 import { v4 as uuid } from "uuid";
 
+import { createOdspUrl } from "../../createOdspUrl.js";
 import { EpochTracker } from "../../epochTracker.js";
 import { mockify } from "../../mockify.js";
 import type { LocalPersistentCache } from "../../odspCache.js";
 import { OdspDocumentDeltaConnection } from "../../odspDocumentDeltaConnection.js";
 import { OdspDocumentServiceFactory } from "../../odspDocumentServiceFactory.js";
+import { OdspDriverUrlResolver } from "../../odspDriverUrlResolver.js";
 import { getHashedDocumentId } from "../../odspPublicUtils.js";
 import { pkgVersion } from "../../packageVersion.js";
 import { SocketIOClientStatic } from "../../socketModule.js";
+import { fetchJoinSession } from "../../vroom.js";
 
 import { ClientSocketMock } from "./socketMock.js";
 
@@ -374,6 +378,101 @@ describe("OdspDocumentDeltaConnection tests", () => {
 			connection.dispose(error);
 			await promptly(rejected);
 		});
+
+		for (const withError of [false, true]) {
+			it(`preserves the disconnect cause between summary flushes (withError: ${withError})`, async () => {
+				assert(socket !== undefined);
+				setConnectResponse();
+				const resolver = new OdspDriverUrlResolver();
+				const url = await resolver.resolve({
+					url: createOdspUrl({ siteUrl, driveId, itemId, dataStorePath: "/" }),
+				});
+				const factory = new OdspDocumentServiceFactory(
+					async () => token,
+					async () => token,
+				);
+				const service = await factory.createDocumentService(url, logger);
+				const sandbox = createSandbox();
+				const clock = sandbox.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+				const joinSessionResponse: ISocketStorageDiscovery = {
+					id: documentId,
+					tenantId,
+					deltaStreamSocketUrl: webSocketUrl,
+					deltaStorageUrl: "https://fake/deltaStorageUrl",
+					snapshotStorageUrl: "https://fake/snapshotStorageUrl",
+					refreshSessionDurationSeconds: 100,
+				};
+				sandbox.stub(fetchJoinSession, mockify.key).resolves(joinSessionResponse);
+				try {
+					const connection = await mockSocket(socket as unknown as Socket, async () =>
+						service.connectToDeltaStream(client),
+					);
+					const storage = await service.connectToStorage();
+					const emitSpy = sandbox.spy(socket, "emit");
+					const uploadOutcome = storage
+						.uploadSummaryWithContext(
+							{
+								type: SummaryType.Tree,
+								tree: { ".protocol": { type: SummaryType.Tree, tree: {} } },
+							},
+							{
+								referenceSequenceNumber: 10,
+								ackHandle: "test-ack",
+								proposalHandle: undefined,
+							},
+						)
+						.catch((error: unknown) => error);
+					let disconnectReason: IAnyDriverError | undefined;
+					connection.once("disconnect", (reason) => {
+						disconnectReason = reason;
+					});
+					const flushRequests = (): ReturnType<typeof emitSpy.getCalls> =>
+						emitSpy.getCalls().filter((call) => call.args[0] === "flush_ops");
+					await clock.tickAsync(0);
+					const requests = flushRequests();
+					assert.equal(requests.length, 1);
+					const { nonce } = requests[0].args[2] as { nonce: string };
+					socket.emit("flush_ops_response", {
+						nonce,
+						code: 200,
+						lastPersistedSequenceNumber: 9,
+					});
+					await clock.tickAsync(500);
+					assert.equal(
+						flushRequests().length,
+						1,
+						"upload should be waiting before flushing again",
+					);
+					const disposalError = withError
+						? createOdspNetworkError("test error", 401)
+						: undefined;
+					connection.dispose(disposalError);
+					assert.equal(
+						flushEvents("FlushCancelledOnDisconnect").length,
+						0,
+						"no flush should be pending at disposal",
+					);
+					await clock.tickAsync(500);
+					assert(isFluidError(disconnectReason));
+					assert.strictEqual(await uploadOutcome, disconnectReason);
+					assert.equal(
+						flushRequests().length,
+						1,
+						"no request should be sent on the disposed connection",
+					);
+					assert.equal(
+						disconnectReason.getTelemetryProperties().isCleanDeltaConnectionDisposal,
+						withError ? undefined : true,
+					);
+					if (disposalError !== undefined) {
+						assert.strictEqual(disconnectReason, disposalError);
+					}
+				} finally {
+					service.dispose();
+					sandbox.restore();
+				}
+			});
+		}
 
 		it("preserves a successful flush result after repeated disposal and late responses", async () => {
 			const connection = await createConnection();

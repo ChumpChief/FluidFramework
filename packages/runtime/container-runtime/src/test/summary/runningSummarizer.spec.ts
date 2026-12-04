@@ -2132,6 +2132,46 @@ describe("Runtime", () => {
 					mockLogger.assertMatchNone([{ eventName: "Running:SummarizeFailed" }]);
 				});
 
+				it("returns submission, broadcast, and NACK from the final on-demand attempt", async () => {
+					await startRunningSummarizer(true);
+					const results = summarizer.summarizeOnDemand({
+						reason: "retry after nack",
+						retryOnFailure: true,
+					});
+					const firstClientSequenceNumber = lastClientSeq;
+					const firstSummarySequenceNumber = lastSummarySeq;
+					await emitNack(0);
+					assertRunCounts(2, 0);
+					const finalClientSequenceNumber = lastClientSeq;
+					const finalSummarySequenceNumber = lastSummarySeq;
+					assert.notStrictEqual(finalClientSequenceNumber, firstClientSequenceNumber);
+					assert.notStrictEqual(finalSummarySequenceNumber, firstSummarySequenceNumber);
+					await emitNack();
+
+					const [submitted, broadcast, acknowledgement] = await Promise.all([
+						results.summarySubmitted,
+						results.summaryOpBroadcasted,
+						results.receivedSummaryAckOrNack,
+					]);
+					assert(submitted.success && submitted.data.stage === "submit");
+					assert.strictEqual(submitted.data.clientSequenceNumber, finalClientSequenceNumber);
+					assert(broadcast.success);
+					assert.strictEqual(
+						broadcast.data.summarizeOp.clientSequenceNumber,
+						finalClientSequenceNumber,
+					);
+					assert.strictEqual(
+						broadcast.data.summarizeOp.sequenceNumber,
+						finalSummarySequenceNumber,
+					);
+					assert(!acknowledgement.success && acknowledgement.data !== undefined);
+					assert.strictEqual(
+						acknowledgement.data.summaryNackOp.contents.summaryProposal.summarySequenceNumber,
+						finalSummarySequenceNumber,
+					);
+					assertRunCounts(2, 0, undefined, 1);
+				});
+
 				it("waits for the active attempt's ack refresh before shutdown completes", async () => {
 					const refresh = new Deferred<void>();
 					const refreshLatestSummary = sinon.spy(async () => refresh.promise);

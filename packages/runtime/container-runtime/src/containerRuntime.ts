@@ -601,6 +601,8 @@ interface IContainerRuntimeInternalEvents {
 	 * Raised when the container transitions from having pending local operations to having none.
 	 */
 	opsSaved: () => void;
+	/** Raised on disposal with the originating error, if any. */
+	disposed: (error: Error | undefined) => void;
 }
 
 /**
@@ -2596,6 +2598,7 @@ export class ContainerRuntime
 		this.inboundBatchAggregator.dispose();
 		this.deltaScheduler.dispose();
 		this._deltaManager.dispose();
+		this.internalEvents.emit("disposed", error);
 		this.emit("dispose");
 		this.removeAllListeners();
 	}
@@ -4687,26 +4690,39 @@ export class ContainerRuntime
 			const pendingOpsTimeout =
 				this.mc.config.getNumber("Fluid.Summarizer.waitForPendingOpsTimeoutMs") ??
 				defaultPendingOpsWaitTimeoutMs;
-			await new Promise<void>((resolve, reject) => {
-				const timeoutId = setTimeout(() => {
-					cleanup();
-					resolve();
-				}, pendingOpsTimeout);
-				const offOpsSaved = this.internalEvents.on("opsSaved", () => {
-					cleanup();
-					resolve();
-				});
-				const onDispose = (): void => {
-					cleanup();
-					reject(new Error("Runtime is disposed while summarizing"));
-				};
-				const cleanup = (): void => {
-					clearTimeout(timeoutId);
-					offOpsSaved();
-					this.off("dispose", onDispose);
-				};
-				this.once("dispose", onDispose);
-			});
+			const referenceSequenceNumber = this.deltaManager.lastSequenceNumber;
+			const minimumSequenceNumber = this.deltaManager.minimumSequenceNumber;
+			const disposal = await new Promise<{ error: Error; canceled?: true } | undefined>(
+				(resolve) => {
+					const timeoutId = setTimeout(() => {
+						cleanup();
+						resolve(undefined);
+					}, pendingOpsTimeout);
+					const offOpsSaved = this.internalEvents.on("opsSaved", () => {
+						cleanup();
+						resolve(undefined);
+					});
+					const offDisposed = this.internalEvents.on("disposed", (error) => {
+						cleanup();
+						resolve(
+							error === undefined
+								? {
+										error: new LoggingError("Runtime is disposed while summarizing"),
+										canceled: true,
+									}
+								: { error },
+						);
+					});
+					const cleanup = (): void => {
+						clearTimeout(timeoutId);
+						offOpsSaved();
+						offDisposed();
+					};
+				},
+			);
+			if (disposal !== undefined) {
+				return { stage: "base", referenceSequenceNumber, minimumSequenceNumber, ...disposal };
+			}
 
 			// Log that there are pending ops while summarizing. This will help us gather data on how often this
 			// happens, whether we attempted to wait for these ops to be acked and what was the result.

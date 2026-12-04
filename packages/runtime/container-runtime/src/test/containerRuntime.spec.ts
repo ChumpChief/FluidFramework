@@ -3061,6 +3061,42 @@ describe("Runtime", () => {
 				);
 			});
 
+			for (const withError of [false, true]) {
+				it(`preserves the cause of disposal while waiting for pending ops (withError: ${withError})`, async () => {
+					submitDataStoreOp(containerRuntime, "fakeId", {
+						type: "op",
+						content: { address: "fakeAddress", contents: "fakeContents" },
+					});
+					await yieldEventLoop();
+
+					const summarize = sandbox.spy(containerRuntime, "summarize");
+					const resultP = containerRuntime.submitSummary({
+						summaryLogger: createChildLogger(),
+						cancellationToken: neverCancelledSummaryToken,
+						latestSummaryRefSeqNum: 0,
+					});
+					await yieldEventLoop();
+					assert.strictEqual(
+						summarize.callCount,
+						0,
+						"summary should be waiting for pending ops",
+					);
+					const error = withError ? new Error("test disposal error") : undefined;
+					containerRuntime.dispose(error);
+
+					const result = await resultP;
+					assert(result.stage === "base");
+					if (error === undefined) {
+						assert.strictEqual(result.canceled, true);
+						assert.strictEqual(result.error?.message, "Runtime is disposed while summarizing");
+					} else {
+						assert.strictEqual(result.canceled, undefined);
+						assert.strictEqual(result.error, error);
+					}
+					assert.strictEqual(summarize.callCount, 0);
+				});
+			}
+
 			it("summary fails after generate if there are pending ops", async () => {
 				// Patch the summarize function to submit messages during it. This way there will be pending
 				// messages after generating the summary.

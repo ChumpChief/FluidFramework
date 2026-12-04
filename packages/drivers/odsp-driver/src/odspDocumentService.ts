@@ -184,11 +184,16 @@ export class OdspDocumentService
 				this.epochTracker,
 				// flushCallback
 				async () => {
-					const currentConnection = this.odspDelayLoadedDeltaStream?.currentDeltaConnection;
+					const deltaStream = this.odspDelayLoadedDeltaStream;
+					const currentConnection = deltaStream?.currentDeltaConnection;
 					if (currentConnection !== undefined && !currentConnection.disposed) {
 						return currentConnection.flush();
 					}
-					throw new Error("Disconnected while uploading summary (attempt to perform flush())");
+					// A disconnect between flush requests did not reject a pending flush, but still caused this failure.
+					throw (
+						deltaStream?.lastDisconnectError ??
+						new Error("Disconnected while uploading summary (attempt to perform flush())")
+					);
 				},
 				() => {
 					return this.odspDelayLoadedDeltaStream?.relayServiceTenantAndSessionId;
