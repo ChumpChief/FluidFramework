@@ -214,7 +214,15 @@ export class OdspDocumentService
 					const deltaStream = this.odspDelayLoadedDeltaStream;
 					const currentConnection = deltaStream?.currentDeltaConnection;
 					if (currentConnection !== undefined && !currentConnection.disposed) {
-						return currentConnection.flush();
+						try {
+							return await currentConnection.flush();
+						} catch (error) {
+							// Disposal rejects a pending flush with the driver error, which may advise retrying the connection.
+							if (currentConnection.disposed && isFluidError(error)) {
+								throw new DisconnectedFlushError(error);
+							}
+							throw error;
+						}
 					}
 					// A cached disconnect cause can carry retry advice for the connection, not for this upload.
 					const disconnectCause = deltaStream?.lastDisconnectError;

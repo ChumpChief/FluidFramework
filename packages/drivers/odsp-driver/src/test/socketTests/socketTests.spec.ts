@@ -393,9 +393,10 @@ describe("OdspDocumentDeltaConnection tests", () => {
 			"service disposal with unprintable cause",
 			"service disposal with an unreadable error message",
 			"service disposal with a retryable read-only error",
+			"service disposal during flush with a retryable read-only error",
 			"failed reconnects",
 		] as const) {
-			it(`preserves the disconnect cause between summary flushes after ${scenario}`, async () => {
+			it(`preserves the summary flush disconnect cause after ${scenario}`, async () => {
 				assert(socket !== undefined);
 				setConnectResponse();
 				const resolver = new OdspDriverUrlResolver();
@@ -451,17 +452,21 @@ describe("OdspDocumentDeltaConnection tests", () => {
 					await clock.tickAsync(0);
 					const requests = flushRequests();
 					assert.equal(requests.length, 1);
-					const { nonce } = requests[0].args[2] as { nonce: string };
-					socket.emit("flush_ops_response", {
-						nonce,
-						code: 200,
-						lastPersistedSequenceNumber: 9,
-					});
+					const disposeDuringFlush =
+						scenario === "service disposal during flush with a retryable read-only error";
+					if (!disposeDuringFlush) {
+						const { nonce } = requests[0].args[2] as { nonce: string };
+						socket.emit("flush_ops_response", {
+							nonce,
+							code: 200,
+							lastPersistedSequenceNumber: 9,
+						});
+					}
 					await clock.tickAsync(500);
 					assert.equal(
 						flushRequests().length,
 						1,
-						"upload should be waiting before flushing again",
+						"the upload should have sent only its first flush request",
 					);
 					const plainError = scenario === "service disposal with plain error";
 					const genericError = scenario === "service disposal with generic Fluid error";
@@ -469,7 +474,8 @@ describe("OdspDocumentDeltaConnection tests", () => {
 					const unreadableMessage =
 						scenario === "service disposal with an unreadable error message";
 					const retryableReadOnlyError =
-						scenario === "service disposal with a retryable read-only error";
+						scenario === "service disposal with a retryable read-only error" ||
+						disposeDuringFlush;
 					let disposalError: Error | undefined;
 					if (plainError) {
 						disposalError = new Error("test error");
@@ -500,9 +506,11 @@ describe("OdspDocumentDeltaConnection tests", () => {
 						connection.dispose(disposalError);
 					}
 					assert.equal(
-						flushEvents("FlushCancelledOnDisconnect").length,
-						0,
-						"no flush should be pending at disposal",
+						mockLogger.events.filter(({ eventName }) =>
+							eventName.endsWith(":FlushCancelledOnDisconnect"),
+						).length,
+						disposeDuringFlush ? 1 : 0,
+						"disposal should reject an in-flight flush only if one is pending",
 					);
 					if (scenario === "failed reconnects") {
 						const reconnectError = createOdspNetworkError("test reconnect error", 500);
