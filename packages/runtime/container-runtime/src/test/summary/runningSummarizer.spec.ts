@@ -2132,6 +2132,35 @@ describe("Runtime", () => {
 					mockLogger.assertMatchNone([{ eventName: "Running:SummarizeFailed" }]);
 				});
 
+				it("emits the result before the on-demand acknowledgement continuation", async () => {
+					await startRunningSummarizer(true);
+					const listener = sinon.spy();
+					summarizer.on("summarize", listener);
+					const results = summarizer.summarizeOnDemand({ reason: "ack ordering" });
+					const reported = results.receivedSummaryAckOrNack.then((result) => {
+						assert(result.success);
+						const eventCount = listener.callCount;
+						summarizer.off("summarize", listener);
+						return eventCount;
+					});
+					const [reportedCount] = await Promise.all([reported, emitAck()]);
+					assert.strictEqual(reportedCount, 1);
+				});
+
+				it("can start another on-demand summary after the NACK continuation", async () => {
+					await startRunningSummarizer(true);
+					const results = summarizer.summarizeOnDemand({ reason: "nack ordering" });
+					const next = (async () => {
+						const result = await results.receivedSummaryAckOrNack.then((value) => value);
+						assert(!result.success);
+						return summarizer.summarizeOnDemand({ reason: "next summary" });
+					})();
+					const [nextResults] = await Promise.all([next, emitNack()]);
+					await emitAck();
+					const nextResult = await nextResults.receivedSummaryAckOrNack;
+					assert(nextResult.success);
+				});
+
 				it("returns submission, broadcast, and NACK from the final on-demand attempt", async () => {
 					await startRunningSummarizer(true);
 					const results = summarizer.summarizeOnDemand({

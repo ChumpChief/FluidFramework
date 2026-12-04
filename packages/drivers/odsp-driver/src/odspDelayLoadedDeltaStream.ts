@@ -242,11 +242,11 @@ export class OdspDelayLoadedDeltaStream {
 					// If we hit this assert, it means that "disconnect" event is emitted before the connection went through
 					// dispose flow which is not correct and could lead to a bunch of errors.
 					assert(connection.disposed, 0x4ae /* Connection should be disposed by now */);
-					this._lastDisconnectError = error instanceof Error ? error : normalizeError(error);
 					this.currentConnection = undefined;
+					this._lastDisconnectError = error instanceof Error ? error : normalizeError(error);
 				});
-				this._lastDisconnectError = undefined;
 				this.currentConnection = connection;
+				this._lastDisconnectError = undefined;
 				return connection;
 			} catch (error) {
 				// Remove join session information from cache only if it is an error is from socket event connect_document_error.
@@ -603,9 +603,9 @@ export class OdspDelayLoadedDeltaStream {
 		return connection;
 	}
 
-	public dispose(): void {
+	public dispose(error?: Error): void {
 		this.clearJoinSessionTimer();
-		this.currentConnection?.dispose();
+		this.currentConnection?.dispose(error);
 		delete this.currentConnection;
 	}
 }

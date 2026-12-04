@@ -5,18 +5,28 @@
 
 import { strict as assert } from "node:assert";
 
-import type {
-	IProvideLayerCompatDetails,
-	IProvideLayerCompatSupportRequirements,
+import {
+	stringToBuffer,
+	type IProvideLayerCompatDetails,
+	type IProvideLayerCompatSupportRequirements,
 } from "@fluid-internal/client-utils";
+import {
+	MockDocumentDeltaConnection,
+	MockDocumentDeltaStorageService,
+} from "@fluid-private/test-loader-utils";
 import { AttachState } from "@fluidframework/container-definitions";
+import { LoaderHeader } from "@fluidframework/container-definitions/internal";
 import { FluidErrorTypes, type ConfigTypes } from "@fluidframework/core-interfaces/internal";
-import type {
-	IDocumentService,
-	IDocumentServiceFactory,
-	IResolvedUrl,
-	IUrlResolver,
+import {
+	DriverErrorTypes,
+	type IDocumentService,
+	type IDocumentServiceFactory,
+	type IDocumentStorageService,
+	type IResolvedUrl,
+	type ISnapshot,
+	type IUrlResolver,
 } from "@fluidframework/driver-definitions/internal";
+import { NonRetryableError } from "@fluidframework/driver-utils/internal";
 import {
 	isFluidError,
 	MockLogger,
@@ -30,6 +40,7 @@ import { v4 as uuid } from "uuid";
 import { asLegacyAlpha, Container } from "../container.js";
 import { Loader } from "../loader.js";
 import type { IPendingDetachedContainerState } from "../serializedStateManager.js";
+import { getDetachedContainerStateFromSerializedContainer } from "../utils.js";
 
 import { AbsentProperty, failProxy, failSometimeProxy } from "./failProxy.js";
 import {
@@ -248,6 +259,111 @@ describe("loader unit test", () => {
 		const container = await loader.createDetachedContainer({ package: "none" });
 		await container.attach({ url: "none" });
 	});
+
+	for (const trigger of ["socket authorization error", "explicit disposal"] as const) {
+		it(`preserves the runtime disposal cause after ${trigger}`, async () => {
+			const resolvedUrl: IResolvedUrl = {
+				id: "test",
+				endpoints: {},
+				tokens: {},
+				type: "fluid",
+				url: "https://localhost/tenant/test",
+			};
+			const urlResolver = failSometimeProxy<IUrlResolver>({
+				resolve: async () => resolvedUrl,
+			});
+			const detached = await new Loader({
+				urlResolver,
+				codeLoader: createTestCodeLoaderProxy(),
+				documentServiceFactory: createTestDocumentServiceFactoryProxy(resolvedUrl),
+			}).createDetachedContainer({ package: "none" });
+			const state = getDetachedContainerStateFromSerializedContainer(detached.serialize());
+			detached.dispose();
+			assert(state.baseSnapshot !== undefined);
+			const snapshot: ISnapshot = {
+				snapshotTree: { ...state.baseSnapshot, id: "test-snapshot" },
+				blobContents: new Map(
+					Object.entries(state.snapshotBlobs).map(([id, blob]) => [
+						id,
+						stringToBuffer(blob, "utf8"),
+					]),
+				),
+				ops: [],
+				sequenceNumber: 0,
+				latestSequenceNumber: 0,
+				snapshotFormatV: 1,
+			};
+			const connection = new MockDocumentDeltaConnection("test-client");
+			let runtimeError: Error | undefined;
+			const loader = new Loader({
+				urlResolver,
+				documentServiceFactory: failSometimeProxy<
+					IDocumentServiceFactory &
+						IProvideLayerCompatDetails &
+						IProvideLayerCompatSupportRequirements
+				>({
+					createDocumentService: async () =>
+						failSometimeProxy<IDocumentService>({
+							resolvedUrl,
+							policies: { supportGetSnapshotApi: true },
+							connectToStorage: async () =>
+								failSometimeProxy<IDocumentStorageService>({
+									getSnapshot: async () => snapshot,
+									getVersions: async () => [{ id: "test-snapshot", treeId: "test-snapshot" }],
+									getSnapshotTree: async () => snapshot.snapshotTree,
+									readBlob: async (id) => {
+										const blob = snapshot.blobContents.get(id);
+										assert(blob !== undefined);
+										return blob;
+									},
+								}),
+							connectToDeltaStorage: async () => new MockDocumentDeltaStorageService([]),
+							connectToDeltaStream: async () => connection,
+							dispose: () => {},
+							on: AbsentProperty,
+							off: AbsentProperty,
+						}),
+					ILayerCompatDetails: AbsentProperty,
+					ILayerCompatSupportRequirements: AbsentProperty,
+				}),
+				codeLoader: createTestCodeLoaderProxy({
+					runtimeWithout_setConnectionStatus: true,
+					disposeRuntime: (cause) => {
+						runtimeError = cause;
+					},
+				}),
+			});
+			const container = await loader.resolve({
+				url: resolvedUrl.url,
+				headers: {
+					[LoaderHeader.loadMode]: { opsBeforeReturn: "cached" },
+					[LoaderHeader.reconnect]: false,
+					[LoaderHeader.clientDetails]: {
+						capabilities: { interactive: false },
+						type: "summarizer",
+					},
+				},
+			});
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			assert(connection.listenerCount("disconnect") > 0);
+			const error = new NonRetryableError("test error", DriverErrorTypes.authorizationError, {
+				driverVersion: undefined,
+			});
+			const disposalErrors: unknown[] = [];
+			container.once("disposed", (cause) => disposalErrors.push(cause));
+			if (trigger === "socket authorization error") {
+				const closeErrors: unknown[] = [];
+				container.once("closed", (cause) => closeErrors.push(cause));
+				connection.emit("disconnect", error);
+				assert.deepEqual(closeErrors, [undefined]);
+				assert.deepEqual(disposalErrors, [undefined]);
+			} else {
+				container.dispose(error);
+				assert.deepEqual(disposalErrors, [error]);
+			}
+			assert.strictEqual(runtimeError, error);
+		});
+	}
 });
 
 describe("DisableLoadConnectionRetries", () => {

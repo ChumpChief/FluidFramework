@@ -1154,8 +1154,12 @@ export class Container
 				this.connectionStateHandler.dispose();
 				this.serializedStateManager.dispose();
 
-				const maybeError = error === undefined ? undefined : new Error(error.message);
-				this._runtime?.dispose(maybeError);
+				// A connection loss can close the container cleanly while still interrupting runtime work.
+				const runtimeError =
+					error ?? this._deltaManager.connectionManager.closingDisconnectCause;
+				this._runtime?.dispose(
+					runtimeError === undefined ? undefined : normalizeError(runtimeError),
+				);
 
 				this.storageAdapter.dispose();
 

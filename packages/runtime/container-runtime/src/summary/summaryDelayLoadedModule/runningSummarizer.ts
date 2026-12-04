@@ -57,12 +57,8 @@ import type {
 
 import { defaultMaxAttempts, defaultMaxAttemptsForSubmitFailures } from "./summarizer.js";
 import { SummarizeHeuristicRunner } from "./summarizerHeuristics.js";
-import {
-	type SummaryAttempt,
-	type SummaryAttemptOutcome,
-	SummaryGenerator,
-} from "./summaryGenerator.js";
-import { SummarizeResultBuilder } from "./summaryResultBuilder.js";
+import { type SummaryAttempt, SummaryGenerator } from "./summaryGenerator.js";
+import { SummarizeResultBuilder, type SummaryAttemptOutcome } from "./summaryResultBuilder.js";
 // eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
 import type { EnqueueSummarizeResult, ISummarizeResults } from "./summaryResultTypes.js";
 
@@ -638,8 +634,10 @@ export class RunningSummarizer
 					cancellationToken: this.cancellationToken,
 					latestSummaryRefSeqNum: this.heuristicData.lastSuccessfulSummary.refSequenceNumber,
 				};
-				const { completion } = this.generator.summarize(summaryOptions, resultsBuilder);
-				const outcome = await completion;
+				const attempt = this.generator.summarize(summaryOptions, resultsBuilder);
+				// Wait on the caller's ACK/NACK promise so reporting and caller continuations run in registration order.
+				await attempt.results.receivedSummaryAckOrNack;
+				const { outcome } = attempt;
 				this.emitAttemptResult(outcome, { currentAttempt: 1, maxAttempts: 1, isLastSummary });
 				if (outcome.result === "success") {
 					this.lastSummarizeFailureEventProps = undefined;
@@ -829,7 +827,8 @@ export class RunningSummarizer
 				false /* finalAttempt */,
 			);
 			results = attempt.results;
-			const outcome = await attempt.completion;
+			await results.receivedSummaryAckOrNack;
+			const { outcome } = attempt;
 			if (outcome.result === "success") {
 				this.emitAttemptResult(outcome, { currentAttempt, maxAttempts });
 				return results;
@@ -867,7 +866,8 @@ export class RunningSummarizer
 			++currentAttempt,
 			true /* finalAttempt */,
 		);
-		finishRetrySequence(await lastAttempt.completion);
+		await lastAttempt.results.receivedSummaryAckOrNack;
+		finishRetrySequence(lastAttempt.outcome);
 		return lastAttempt.results;
 	}
 

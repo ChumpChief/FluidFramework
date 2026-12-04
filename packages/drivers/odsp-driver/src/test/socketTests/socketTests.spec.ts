@@ -379,8 +379,13 @@ describe("OdspDocumentDeltaConnection tests", () => {
 			await promptly(rejected);
 		});
 
-		for (const withError of [false, true]) {
-			it(`preserves the disconnect cause between summary flushes (withError: ${withError})`, async () => {
+		for (const scenario of [
+			"clean disposal",
+			"connection disposal with error",
+			"service disposal with error",
+			"failed reconnects",
+		] as const) {
+			it(`preserves the disconnect cause between summary flushes after ${scenario}`, async () => {
 				assert(socket !== undefined);
 				setConnectResponse();
 				const resolver = new OdspDriverUrlResolver();
@@ -443,15 +448,32 @@ describe("OdspDocumentDeltaConnection tests", () => {
 						1,
 						"upload should be waiting before flushing again",
 					);
+					const withError =
+						scenario === "connection disposal with error" ||
+						scenario === "service disposal with error";
 					const disposalError = withError
 						? createOdspNetworkError("test error", 401)
 						: undefined;
-					connection.dispose(disposalError);
+					if (scenario === "service disposal with error") {
+						service.dispose(disposalError);
+					} else {
+						connection.dispose(disposalError);
+					}
 					assert.equal(
 						flushEvents("FlushCancelledOnDisconnect").length,
 						0,
 						"no flush should be pending at disposal",
 					);
+					if (scenario === "failed reconnects") {
+						const reconnectError = createOdspNetworkError("test reconnect error", 500);
+						const createConnectionStub = sandbox
+							.stub(OdspDocumentDeltaConnection, "create")
+							.rejects(reconnectError);
+						// A second attempt must still have the original cause after the first reconnect fails.
+						await assert.rejects(service.connectToDeltaStream(client), reconnectError);
+						await assert.rejects(service.connectToDeltaStream(client), reconnectError);
+						assert.equal(createConnectionStub.callCount, 2);
+					}
 					await clock.tickAsync(500);
 					assert(isFluidError(disconnectReason));
 					assert.strictEqual(await uploadOutcome, disconnectReason);

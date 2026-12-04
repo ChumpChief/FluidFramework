@@ -54,6 +54,7 @@ export function createTestCodeLoaderProxy(props?: {
 	createDetachedBlob?: boolean;
 	layerCompatDetails?: ILayerCompatDetails;
 	runtimeWithout_setConnectionStatus?: true;
+	disposeRuntime?: IRuntime["dispose"];
 }): ICodeDetailsLoader {
 	return {
 		load: async () => {
@@ -82,6 +83,9 @@ export function createTestCodeLoaderProxy(props?: {
 										pending: [],
 									}),
 									disposed: false,
+									...(props?.disposeRuntime === undefined
+										? {}
+										: { dispose: props.disposeRuntime, close: AbsentProperty }),
 									setConnectionState: props?.runtimeWithout_setConnectionStatus
 										? () => {}
 										: AbsentProperty,

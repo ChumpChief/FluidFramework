@@ -27,7 +27,21 @@ import type {
 	ISummarizeResults,
 } from "./summaryResultTypes.js";
 
+/** The internal reporting outcome of an attempt. A canceled attempt still fails any pending milestones. */
+export type SummaryAttemptOutcome =
+	| { result: "success" }
+	| {
+			result: "failure" | "canceled";
+			// eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
+			error: IRetriableFailureError;
+			failureMessage: string;
+			summaryNack: boolean;
+	  };
+
 export class SummarizeResultBuilder {
+	// Set before settling the ACK/NACK promise so the reporter can read it from its continuation.
+	private attemptOutcome: SummaryAttemptOutcome | undefined;
+
 	public readonly summarySubmitted = new Deferred<
 		// eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
 		SummarizeResultPart<SubmitSummaryResult, SubmitSummaryFailureData>
@@ -41,6 +55,17 @@ export class SummarizeResultBuilder {
 		SummarizeResultPart<IAckSummaryResult, INackSummaryResult>
 	>();
 
+	public get outcome(): SummaryAttemptOutcome {
+		assert(this.attemptOutcome !== undefined, "The summary attempt has not finished");
+		return this.attemptOutcome;
+	}
+
+	// eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
+	public acknowledge(data: IAckSummaryResult): void {
+		this.attemptOutcome = { result: "success" };
+		this.receivedSummaryAckOrNack.resolve({ success: true, data });
+	}
+
 	/**
 	 * Fails one or more of the three results as per the passed params.
 	 * If submit fails, all three results fail.
@@ -51,10 +76,17 @@ export class SummarizeResultBuilder {
 		message: string,
 		// eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
 		error: IRetriableFailureError,
-		// eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
-		submitFailureResult?: SubmitSummaryFailureData,
-		// eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
-		nackSummaryResult?: INackSummaryResult,
+		{
+			result = "failure",
+			submitFailureResult,
+			nackSummaryResult,
+		}: {
+			result?: "failure" | "canceled";
+			// eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
+			submitFailureResult?: SubmitSummaryFailureData | undefined;
+			// eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
+			nackSummaryResult?: INackSummaryResult | undefined;
+		} = {},
 	): void {
 		assert(
 			!this.receivedSummaryAckOrNack.isCompleted,
@@ -62,18 +94,25 @@ export class SummarizeResultBuilder {
 		);
 
 		// eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
-		const result: SummarizeResultPart<undefined> = {
+		const failure: SummarizeResultPart<undefined> = {
 			success: false,
 			message,
 			data: undefined,
 			error,
 		} as const;
 
+		this.attemptOutcome = {
+			result,
+			error,
+			failureMessage: message,
+			summaryNack: nackSummaryResult !== undefined,
+		};
+
 		// Note that if any of these are already resolved, it will be a no-op. For example, if ack nack failed but
 		// submit summary and op broadcast has already been resolved as passed, only ack nack result will get modified.
-		this.summarySubmitted.resolve({ ...result, data: submitFailureResult });
-		this.summaryOpBroadcasted.resolve(result);
-		this.receivedSummaryAckOrNack.resolve({ ...result, data: nackSummaryResult });
+		this.summarySubmitted.resolve({ ...failure, data: submitFailureResult });
+		this.summaryOpBroadcasted.resolve(failure);
+		this.receivedSummaryAckOrNack.resolve({ ...failure, data: nackSummaryResult });
 	}
 	// eslint-disable-next-line import-x/no-deprecated -- Internal implementation use is supported (AB#88250).
 	public build(): ISummarizeResults {

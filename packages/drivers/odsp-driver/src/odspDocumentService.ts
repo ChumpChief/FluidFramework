@@ -26,6 +26,7 @@ import type {
 import {
 	createChildMonitoringContext,
 	type MonitoringContext,
+	normalizeError,
 	type TelemetryLoggerExt,
 } from "@fluidframework/telemetry-utils/internal";
 
@@ -57,8 +58,6 @@ export class OdspDocumentService
 	private socketModuleP: Promise<OdspDelayLoadedDeltaStream> | undefined;
 
 	private odspDelayLoadedDeltaStream: OdspDelayLoadedDeltaStream | undefined;
-
-	private odspSocketModuleLoaded: boolean = false;
 
 	/**
 	 * Creates a new OdspDocumentService instance.
@@ -255,19 +254,15 @@ export class OdspDocumentService
 	public async connectToDeltaStream(client: IClient): Promise<IDocumentDeltaConnection> {
 		// eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing -- using ??= could change behavior if value is falsy
 		if (this.socketModuleP === undefined) {
-			this.socketModuleP = this.getDelayLoadedDeltaStream();
-		}
-		return this.socketModuleP
-			.then(async (m) => {
-				this.odspSocketModuleLoaded = true;
-				return m.connectToDeltaStream(client);
-			})
-			.catch((error) => {
-				// Setting undefined in case someone tries to recover from module failure by calling again.
+			this.socketModuleP = this.getDelayLoadedDeltaStream().catch((error) => {
+				// A failed module load can be retried on the next connection attempt.
 				this.socketModuleP = undefined;
-				this.odspSocketModuleLoaded = false;
 				throw error;
 			});
+		}
+		// Reuse the loaded stream even if a connection attempt fails so it retains the last disconnect cause.
+		const deltaStream = await this.socketModuleP;
+		return deltaStream.connectToDeltaStream(client);
 	}
 
 	/**
@@ -277,7 +272,10 @@ export class OdspDocumentService
 	 * @returns The delta stream object.
 	 */
 	private async getDelayLoadedDeltaStream(): Promise<OdspDelayLoadedDeltaStream> {
-		assert(this.odspSocketModuleLoaded === false, 0x507 /* Should be loaded only once */);
+		assert(
+			this.odspDelayLoadedDeltaStream === undefined,
+			0x507 /* Should be loaded only once */,
+		);
 		const module = await import(
 			/* webpackChunkName: "socketModule" */ "./odspDelayLoadedDeltaStream.js"
 		)
@@ -317,7 +315,9 @@ export class OdspDocumentService
 		}
 		this._opsCache?.dispose();
 		// Only need to dipose this, if it is already loaded.
-		this.odspDelayLoadedDeltaStream?.dispose();
+		this.odspDelayLoadedDeltaStream?.dispose(
+			error === undefined ? undefined : normalizeError(error),
+		);
 	}
 
 	protected get opsCache(): OpsCache | undefined {

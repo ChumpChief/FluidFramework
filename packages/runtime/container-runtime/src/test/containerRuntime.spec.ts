@@ -118,6 +118,9 @@ import {
 	type ISummaryCancellationToken,
 	type IContainerRuntimeMetadata,
 	neverCancelledSummaryToken,
+	RunningSummarizer,
+	SummarizeHeuristicData,
+	SummaryCollection,
 	idCompressorBlobName,
 	metadataBlobName,
 	recentBatchInfoBlobName,
@@ -3063,6 +3066,29 @@ describe("Runtime", () => {
 
 			for (const withError of [false, true]) {
 				it(`preserves the cause of disposal while waiting for pending ops (withError: ${withError})`, async () => {
+					const collection = new SummaryCollection(
+						containerRuntime.deltaManager,
+						createChildLogger(),
+					);
+					const summarizer = await RunningSummarizer.start(
+						createChildLogger(),
+						collection.createWatcher("test-summarizer"),
+						{
+							state: "disableHeuristics",
+							maxAckWaitTime: 500,
+							maxOpsSinceLastSummary: 1000,
+							initialSummarizerDelayMs: 0,
+						},
+						async (options) => containerRuntime.submitSummary(options),
+						async () => {},
+						new SummarizeHeuristicData(0, { refSequenceNumber: 0, summaryTime: Date.now() }),
+						collection,
+						neverCancelledSummaryToken,
+						() => {},
+						containerRuntime,
+					);
+					const outcomes: string[] = [];
+					summarizer.on("summarize", (event) => outcomes.push(event.result));
 					submitDataStoreOp(containerRuntime, "fakeId", {
 						type: "op",
 						content: { address: "fakeAddress", contents: "fakeContents" },
@@ -3070,10 +3096,8 @@ describe("Runtime", () => {
 					await yieldEventLoop();
 
 					const summarize = sandbox.spy(containerRuntime, "summarize");
-					const resultP = containerRuntime.submitSummary({
-						summaryLogger: createChildLogger(),
-						cancellationToken: neverCancelledSummaryToken,
-						latestSummaryRefSeqNum: 0,
+					const results = summarizer.summarizeOnDemand({
+						reason: "dispose while waiting for pending ops",
 					});
 					await yieldEventLoop();
 					assert.strictEqual(
@@ -3084,13 +3108,15 @@ describe("Runtime", () => {
 					const error = withError ? new Error("test disposal error") : undefined;
 					containerRuntime.dispose(error);
 
-					const result = await resultP;
-					assert(result.stage === "base");
+					const result = await results.summarySubmitted;
+					assert(!result.success);
+					assert.deepEqual(result.data, { stage: "base" });
+					await summarizer.waitStop(false);
+					summarizer.dispose();
+					assert.deepEqual(outcomes, [withError ? "failure" : "canceled"]);
 					if (error === undefined) {
-						assert.strictEqual(result.canceled, true);
-						assert.strictEqual(result.error?.message, "Runtime is disposed while summarizing");
+						assert.strictEqual(result.error.message, "Runtime is disposed while summarizing");
 					} else {
-						assert.strictEqual(result.canceled, undefined);
 						assert.strictEqual(result.error, error);
 					}
 					assert.strictEqual(summarize.callCount, 0);
