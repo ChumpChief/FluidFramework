@@ -34,6 +34,7 @@ import type {
 	OpaqueJsonDeserialized,
 } from "@fluidframework/core-interfaces/internal";
 import { Deferred } from "@fluidframework/core-utils/internal";
+import { ThrottlingError } from "@fluidframework/driver-utils/internal";
 import type { ISummaryTree, SummaryObject } from "@fluidframework/driver-definitions";
 import {
 	type ISnapshot,
@@ -3064,8 +3065,12 @@ describe("Runtime", () => {
 				);
 			});
 
-			for (const withError of [false, true]) {
-				it(`preserves the cause of disposal while waiting for pending ops (withError: ${withError})`, async () => {
+			for (const disposal of [
+				"clean disposal",
+				"disposal with error",
+				"disposal with retry delay",
+			] as const) {
+				it(`reports ${disposal} while waiting for pending ops without retrying`, async () => {
 					const collection = new SummaryCollection(
 						containerRuntime.deltaManager,
 						createChildLogger(),
@@ -3096,8 +3101,10 @@ describe("Runtime", () => {
 					await yieldEventLoop();
 
 					const summarize = sandbox.spy(containerRuntime, "summarize");
+					const submitSummary = sandbox.spy(containerRuntime, "submitSummary");
 					const results = summarizer.summarizeOnDemand({
 						reason: "dispose while waiting for pending ops",
+						retryOnFailure: disposal === "disposal with retry delay",
 					});
 					await yieldEventLoop();
 					assert.strictEqual(
@@ -3105,15 +3112,35 @@ describe("Runtime", () => {
 						0,
 						"summary should be waiting for pending ops",
 					);
-					const error = withError ? new Error("test disposal error") : undefined;
+					let error: Error | undefined;
+					if (disposal === "disposal with retry delay") {
+						error = new ThrottlingError("test disposal error", 30, {
+							driverVersion: undefined,
+						});
+					} else if (disposal === "disposal with error") {
+						error = new Error("test disposal error");
+					}
+					let settled = false;
+					const acknowledgement = results.receivedSummaryAckOrNack.then((ackNack) => {
+						settled = true;
+						return ackNack;
+					});
 					containerRuntime.dispose(error);
+					await clock.tickAsync(0);
+					assert(
+						settled,
+						"disposal must settle the request without waiting for a retry delay",
+					);
+					assert.strictEqual(submitSummary.callCount, 1);
+					const ackResult = await acknowledgement;
+					assert(!ackResult.success);
 
 					const result = await results.summarySubmitted;
 					assert(!result.success);
 					assert.deepEqual(result.data, { stage: "base" });
 					await summarizer.waitStop(false);
 					summarizer.dispose();
-					assert.deepEqual(outcomes, [withError ? "failure" : "canceled"]);
+					assert.deepEqual(outcomes, [error === undefined ? "canceled" : "failure"]);
 					if (error === undefined) {
 						assert.strictEqual(result.error.message, "Runtime is disposed while summarizing");
 					} else {

@@ -85,7 +85,11 @@ export function createTestCodeLoaderProxy(props?: {
 									disposed: false,
 									...(props?.disposeRuntime === undefined
 										? {}
-										: { dispose: props.disposeRuntime, close: AbsentProperty }),
+										: {
+												dispose: props.disposeRuntime,
+												close: AbsentProperty,
+												process: () => {},
+											}),
 									setConnectionState: props?.runtimeWithout_setConnectionStatus
 										? () => {}
 										: AbsentProperty,

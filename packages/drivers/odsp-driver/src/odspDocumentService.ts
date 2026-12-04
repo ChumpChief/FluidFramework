@@ -25,8 +25,9 @@ import type {
 } from "@fluidframework/odsp-driver-definitions/internal";
 import {
 	createChildMonitoringContext,
+	extractLogSafeErrorProperties,
+	isFluidError,
 	type MonitoringContext,
-	normalizeError,
 	type TelemetryLoggerExt,
 } from "@fluidframework/telemetry-utils/internal";
 
@@ -314,9 +315,11 @@ export class OdspDocumentService
 			this.epochTracker.removeEntries().catch(() => {});
 		}
 		this._opsCache?.dispose();
-		// Only need to dipose this, if it is already loaded.
+		// Only dispose the stream if it has been loaded. Leave plain errors for the connection to classify.
 		this.odspDelayLoadedDeltaStream?.dispose(
-			error === undefined ? undefined : normalizeError(error),
+			error === undefined || error instanceof Error || isFluidError(error)
+				? error
+				: new Error(extractLogSafeErrorProperties(error, true /* sanitizeStack */).message),
 		);
 	}
 

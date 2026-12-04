@@ -22,9 +22,11 @@ import {
 	type IDocumentService,
 	type IDocumentServiceFactory,
 	type IDocumentStorageService,
+	type IClientJoin,
 	type IResolvedUrl,
 	type ISnapshot,
 	type IUrlResolver,
+	MessageType,
 } from "@fluidframework/driver-definitions/internal";
 import { NonRetryableError } from "@fluidframework/driver-utils/internal";
 import {
@@ -260,7 +262,11 @@ describe("loader unit test", () => {
 		await container.attach({ url: "none" });
 	});
 
-	for (const trigger of ["socket authorization error", "explicit disposal"] as const) {
+	for (const trigger of [
+		"socket authorization error",
+		"disposal from disconnected listener",
+		"explicit disposal",
+	] as const) {
 		it(`preserves the runtime disposal cause after ${trigger}`, async () => {
 			const resolvedUrl: IResolvedUrl = {
 				id: "test",
@@ -346,20 +352,54 @@ describe("loader unit test", () => {
 			});
 			await new Promise<void>((resolve) => setTimeout(resolve, 0));
 			assert(connection.listenerCount("disconnect") > 0);
+			const disposeOnDisconnect = trigger === "disposal from disconnected listener";
+			if (disposeOnDisconnect) {
+				const connected = new Promise<void>((resolve) =>
+					container.once("connected", () => resolve()),
+				);
+				const join: IClientJoin = {
+					clientId: connection.clientId,
+					detail: {
+						mode: "write",
+						details: { capabilities: { interactive: false }, type: "summarizer" },
+						permission: [],
+						user: connection.claims.user,
+						scopes: connection.claims.scopes,
+						timestamp: 0,
+					},
+				};
+				connection.emitOp(resolvedUrl.id, [
+					{
+						type: MessageType.ClientJoin,
+						// The protocol uses null for system messages.
+						// eslint-disable-next-line unicorn/no-null
+						clientId: null,
+						sequenceNumber: 1,
+						minimumSequenceNumber: 0,
+						referenceSequenceNumber: 0,
+						clientSequenceNumber: 1,
+						contents: undefined,
+						timestamp: 0,
+						data: JSON.stringify(join),
+					},
+				]);
+				await connected;
+				container.once("disconnected", () => container.dispose());
+			}
 			const error = new NonRetryableError("test error", DriverErrorTypes.authorizationError, {
 				driverVersion: undefined,
 			});
 			const disposalErrors: unknown[] = [];
 			container.once("disposed", (cause) => disposalErrors.push(cause));
-			if (trigger === "socket authorization error") {
+			if (trigger === "explicit disposal") {
+				container.dispose(error);
+				assert.deepEqual(disposalErrors, [error]);
+			} else {
 				const closeErrors: unknown[] = [];
 				container.once("closed", (cause) => closeErrors.push(cause));
 				connection.emit("disconnect", error);
-				assert.deepEqual(closeErrors, [undefined]);
+				assert.deepEqual(closeErrors, disposeOnDisconnect ? [] : [undefined]);
 				assert.deepEqual(disposalErrors, [undefined]);
-			} else {
-				container.dispose(error);
-				assert.deepEqual(disposalErrors, [error]);
 			}
 			assert.strictEqual(runtimeError, error);
 		});

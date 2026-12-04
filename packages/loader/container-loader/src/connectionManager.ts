@@ -235,7 +235,7 @@ export class ConnectionManager implements IConnectionManager {
 		return this._reconnectMode;
 	}
 
-	/** The disconnect cause during a synchronous close when reconnect is disabled. */
+	/** The disconnect cause during synchronous disconnect and close handling when reconnect is disabled. */
 	public get closingDisconnectCause(): IAnyDriverError | undefined {
 		return this._closingDisconnectCause;
 	}
@@ -1017,31 +1017,34 @@ export class ConnectionManager implements IConnectionManager {
 		// If we're already disconnected/disconnecting it's not appropriate to call this again.
 		assert(this.connection !== undefined, 0x0eb /* "Missing connection for reconnect" */);
 
-		this.disconnectFromDeltaStream(reason);
-
-		// We will always trigger reconnect, even if canRetry is false.
-		// Any truly fatal error state will result in container close upon attempted reconnect,
-		// which is a preferable to closing abruptly when a live connection fails.
-		if (reason.error?.canRetry === false) {
-			this.logger.sendTelemetryEvent(
-				{
-					eventName: "reconnectingDespiteFatalError",
-					reconnectMode: this.reconnectMode,
-				},
-				reason.error,
-			);
-		}
-
+		const previousClosingCause = this._closingDisconnectCause;
 		if (this.reconnectMode === ReconnectMode.Never) {
-			// Do not raise container error if we are closing just because we lost connection.
-			// Those errors (like IdleDisconnect) would show up in telemetry dashboards and
-			// are very misleading, as first initial reaction - some logic is broken.
 			this._closingDisconnectCause = reason.error;
-			try {
-				this.props.closeHandler();
-			} finally {
-				this._closingDisconnectCause = undefined;
+		}
+		try {
+			this.disconnectFromDeltaStream(reason);
+
+			// We will always trigger reconnect, even if canRetry is false.
+			// Any truly fatal error state will result in container close upon attempted reconnect,
+			// which is a preferable to closing abruptly when a live connection fails.
+			if (reason.error?.canRetry === false) {
+				this.logger.sendTelemetryEvent(
+					{
+						eventName: "reconnectingDespiteFatalError",
+						reconnectMode: this.reconnectMode,
+					},
+					reason.error,
+				);
 			}
+
+			if (this.reconnectMode === ReconnectMode.Never) {
+				// Do not raise container error if we are closing just because we lost connection.
+				// Those errors (like IdleDisconnect) would show up in telemetry dashboards and
+				// are very misleading, as first initial reaction - some logic is broken.
+				this.props.closeHandler();
+			}
+		} finally {
+			this._closingDisconnectCause = previousClosingCause;
 		}
 
 		// If closed then we can't reconnect

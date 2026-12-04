@@ -383,6 +383,7 @@ describe("OdspDocumentDeltaConnection tests", () => {
 			"clean disposal",
 			"connection disposal with error",
 			"service disposal with error",
+			"service disposal with plain error",
 			"failed reconnects",
 		] as const) {
 			it(`preserves the disconnect cause between summary flushes after ${scenario}`, async () => {
@@ -448,13 +449,17 @@ describe("OdspDocumentDeltaConnection tests", () => {
 						1,
 						"upload should be waiting before flushing again",
 					);
-					const withError =
+					const plainError = scenario === "service disposal with plain error";
+					let disposalError: Error | undefined;
+					if (plainError) {
+						disposalError = new Error("test error");
+					} else if (
 						scenario === "connection disposal with error" ||
-						scenario === "service disposal with error";
-					const disposalError = withError
-						? createOdspNetworkError("test error", 401)
-						: undefined;
-					if (scenario === "service disposal with error") {
+						scenario === "service disposal with error"
+					) {
+						disposalError = createOdspNetworkError("test error", 401);
+					}
+					if (scenario === "service disposal with error" || plainError) {
 						service.dispose(disposalError);
 					} else {
 						connection.dispose(disposalError);
@@ -484,9 +489,13 @@ describe("OdspDocumentDeltaConnection tests", () => {
 					);
 					assert.equal(
 						disconnectReason.getTelemetryProperties().isCleanDeltaConnectionDisposal,
-						withError ? undefined : true,
+						disposalError === undefined ? true : undefined,
 					);
-					if (disposalError !== undefined) {
+					if (plainError) {
+						assert.equal(disconnectReason.message, disposalError?.message);
+						assert.equal(disconnectReason.errorType, DriverErrorTypes.genericNetworkError);
+						assert.equal(disconnectReason.canRetry, false);
+					} else if (disposalError !== undefined) {
 						assert.strictEqual(disconnectReason, disposalError);
 					}
 				} finally {

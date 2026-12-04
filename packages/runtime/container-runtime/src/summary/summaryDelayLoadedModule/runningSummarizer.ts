@@ -842,7 +842,10 @@ export class RunningSummarizer
 				? defaultMaxAttempts
 				: this.maxAttemptsForSubmitFailures;
 
-			const retryAfterSeconds = outcome.error.retryAfterSeconds;
+			// A disposal error can carry a retry delay even though this runtime can no longer submit.
+			const retryAfterSeconds = this.runtime.disposed
+				? undefined
+				: outcome.error.retryAfterSeconds;
 			if (retryAfterSeconds === undefined) {
 				finishRetrySequence(outcome);
 				return results;
