@@ -17,7 +17,11 @@ import {
 	OdspErrorTypes,
 } from "@fluidframework/odsp-driver-definitions/internal";
 import type { TelemetryLoggerExt } from "@fluidframework/telemetry-utils/internal";
-import { MockLogger, isFluidError } from "@fluidframework/telemetry-utils/internal";
+import {
+	GenericError,
+	MockLogger,
+	isFluidError,
+} from "@fluidframework/telemetry-utils/internal";
 import type { ITelemetryLoggerExt } from "@fluidframework/telemetry-utils/legacy";
 import { createSandbox, type SinonStub, spy, stub } from "sinon";
 import type { Socket } from "socket.io-client";
@@ -384,6 +388,8 @@ describe("OdspDocumentDeltaConnection tests", () => {
 			"connection disposal with error",
 			"service disposal with error",
 			"service disposal with plain error",
+			"service disposal with generic Fluid error",
+			"service disposal with unprintable cause",
 			"failed reconnects",
 		] as const) {
 			it(`preserves the disconnect cause between summary flushes after ${scenario}`, async () => {
@@ -450,17 +456,21 @@ describe("OdspDocumentDeltaConnection tests", () => {
 						"upload should be waiting before flushing again",
 					);
 					const plainError = scenario === "service disposal with plain error";
+					const genericError = scenario === "service disposal with generic Fluid error";
+					const unprintableCause = scenario === "service disposal with unprintable cause";
 					let disposalError: Error | undefined;
 					if (plainError) {
 						disposalError = new Error("test error");
+					} else if (genericError) {
+						disposalError = new GenericError("test error");
 					} else if (
 						scenario === "connection disposal with error" ||
 						scenario === "service disposal with error"
 					) {
 						disposalError = createOdspNetworkError("test error", 401);
 					}
-					if (scenario === "service disposal with error" || plainError) {
-						service.dispose(disposalError);
+					if (scenario.startsWith("service disposal")) {
+						service.dispose(unprintableCause ? Object.create(null) : disposalError);
 					} else {
 						connection.dispose(disposalError);
 					}
@@ -489,11 +499,19 @@ describe("OdspDocumentDeltaConnection tests", () => {
 					);
 					assert.equal(
 						disconnectReason.getTelemetryProperties().isCleanDeltaConnectionDisposal,
-						disposalError === undefined ? true : undefined,
+						disposalError === undefined && !unprintableCause ? true : undefined,
 					);
-					if (plainError) {
-						assert.equal(disconnectReason.message, disposalError?.message);
-						assert.equal(disconnectReason.errorType, DriverErrorTypes.genericNetworkError);
+					if (plainError || genericError || unprintableCause) {
+						assert.equal(
+							disconnectReason.message,
+							disposalError?.message ?? "Document service disposed with an error",
+						);
+						assert.equal(
+							disconnectReason.errorType,
+							genericError
+								? DriverErrorTypes.genericError
+								: DriverErrorTypes.genericNetworkError,
+						);
 						assert.equal(disconnectReason.canRetry, false);
 					} else if (disposalError !== undefined) {
 						assert.strictEqual(disconnectReason, disposalError);

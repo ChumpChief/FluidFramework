@@ -17,6 +17,7 @@ import type {
 	IResolvedUrl,
 	ISequencedDocumentMessage,
 } from "@fluidframework/driver-definitions/internal";
+import { NonRetryableError } from "@fluidframework/driver-utils/internal";
 import type {
 	HostStoragePolicy,
 	IOdspResolvedUrl,
@@ -29,6 +30,7 @@ import {
 	isFluidError,
 	type MonitoringContext,
 	type TelemetryLoggerExt,
+	wrapError,
 } from "@fluidframework/telemetry-utils/internal";
 
 import type { HostStoragePolicyInternal } from "./contracts.js";
@@ -44,6 +46,27 @@ import { hasOdcOrigin } from "./odspUrlHelper.js";
 import { getOdspResolvedUrl } from "./odspUtils.js";
 import { OpsCache } from "./opsCaching.js";
 import { RetryErrorsStorageAdapter } from "./retryErrorsStorageAdapter.js";
+
+function getDeltaStreamDisposalError(error: unknown): Error | undefined {
+	try {
+		if (isFluidError(error)) {
+			return "canRetry" in error && typeof error.canRetry === "boolean"
+				? error
+				: wrapError(
+						error,
+						(message) =>
+							new NonRetryableError(message, error.errorType, { driverVersion: undefined }),
+					);
+		}
+		if (error === undefined || error instanceof Error) {
+			return error;
+		}
+		return new Error(extractLogSafeErrorProperties(error, true /* sanitizeStack */).message);
+	} catch {
+		// An unreadable cause must not prevent the connection from closing.
+		return new Error("Document service disposed with an error");
+	}
+}
 
 /**
  * The DocumentService manages the Socket.IO connection and manages routing requests to connected
@@ -315,12 +338,7 @@ export class OdspDocumentService
 			this.epochTracker.removeEntries().catch(() => {});
 		}
 		this._opsCache?.dispose();
-		// Only dispose the stream if it has been loaded. Leave plain errors for the connection to classify.
-		this.odspDelayLoadedDeltaStream?.dispose(
-			error === undefined || error instanceof Error || isFluidError(error)
-				? error
-				: new Error(extractLogSafeErrorProperties(error, true /* sanitizeStack */).message),
-		);
+		this.odspDelayLoadedDeltaStream?.dispose(getDeltaStreamDisposalError(error));
 	}
 
 	protected get opsCache(): OpsCache | undefined {

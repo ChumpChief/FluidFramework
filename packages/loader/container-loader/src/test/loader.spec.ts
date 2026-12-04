@@ -27,6 +27,7 @@ import {
 	type ISnapshot,
 	type IUrlResolver,
 	MessageType,
+	NackErrorType,
 } from "@fluidframework/driver-definitions/internal";
 import { NonRetryableError } from "@fluidframework/driver-utils/internal";
 import {
@@ -265,6 +266,7 @@ describe("loader unit test", () => {
 	for (const trigger of [
 		"socket authorization error",
 		"disposal from disconnected listener",
+		"disposal from disconnected listener after a fatal NACK",
 		"explicit disposal",
 	] as const) {
 		it(`preserves the runtime disposal cause after ${trigger}`, async () => {
@@ -352,7 +354,9 @@ describe("loader unit test", () => {
 			});
 			await new Promise<void>((resolve) => setTimeout(resolve, 0));
 			assert(connection.listenerCount("disconnect") > 0);
-			const disposeOnDisconnect = trigger === "disposal from disconnected listener";
+			const fatalNack = trigger === "disposal from disconnected listener after a fatal NACK";
+			const disposeOnDisconnect =
+				trigger === "disposal from disconnected listener" || fatalNack;
 			if (disposeOnDisconnect) {
 				const connected = new Promise<void>((resolve) =>
 					container.once("connected", () => resolve()),
@@ -397,11 +401,32 @@ describe("loader unit test", () => {
 			} else {
 				const closeErrors: unknown[] = [];
 				container.once("closed", (cause) => closeErrors.push(cause));
-				connection.emit("disconnect", error);
+				if (fatalNack) {
+					connection.emitNack(resolvedUrl.id, [
+						{
+							content: {
+								code: 403,
+								type: NackErrorType.BadRequestError,
+								message: "test nack",
+							},
+						},
+					]);
+				} else {
+					connection.emit("disconnect", error);
+				}
 				assert.deepEqual(closeErrors, disposeOnDisconnect ? [] : [undefined]);
 				assert.deepEqual(disposalErrors, [undefined]);
 			}
-			assert.strictEqual(runtimeError, error);
+			if (fatalNack) {
+				assert(isFluidError(runtimeError));
+				assert.strictEqual(
+					runtimeError.message,
+					`Nack (${NackErrorType.BadRequestError}): test nack`,
+				);
+				assert.strictEqual(runtimeError.getTelemetryProperties().canRetry, false);
+			} else {
+				assert.strictEqual(runtimeError, error);
+			}
 		});
 	}
 });

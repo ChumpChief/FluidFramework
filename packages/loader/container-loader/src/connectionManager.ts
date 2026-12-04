@@ -170,7 +170,7 @@ export class ConnectionManager implements IConnectionManager {
 	 * Controls whether the DeltaManager will automatically reconnect to the delta stream after receiving a disconnect.
 	 */
 	private _reconnectMode: ReconnectMode;
-	private _closingDisconnectCause: IAnyDriverError | undefined;
+	private _closingDisconnectCause: ICriticalContainerError | undefined;
 
 	/**
 	 * True if there is pending (async) reconnection from "read" to "write"
@@ -235,8 +235,8 @@ export class ConnectionManager implements IConnectionManager {
 		return this._reconnectMode;
 	}
 
-	/** The disconnect cause during synchronous disconnect and close handling when reconnect is disabled. */
-	public get closingDisconnectCause(): IAnyDriverError | undefined {
+	/** The disconnect cause while notifying listeners during a synchronous container close. */
+	public get closingDisconnectCause(): ICriticalContainerError | undefined {
 		return this._closingDisconnectCause;
 	}
 
@@ -408,14 +408,20 @@ export class ConnectionManager implements IConnectionManager {
 		};
 
 		const oldReadonlyValue = this.readonly;
-		// This raises "disconnect" event if we have active connection.
-		this.disconnectFromDeltaStream(disconnectReason);
+		const previousClosingCause = this._closingDisconnectCause;
+		this._closingDisconnectCause = error ?? previousClosingCause;
+		try {
+			// A disconnect listener can dispose the runtime before this close returns.
+			this.disconnectFromDeltaStream(disconnectReason);
 
-		if (switchToReadonly) {
-			// Notify everyone we are in read-only state.
-			// Useful for data stores in case we hit some critical error,
-			// to switch to a mode where user edits are not accepted
-			this.set_readonlyPermissions(true, oldReadonlyValue, disconnectReason);
+			if (switchToReadonly) {
+				// Notify everyone we are in read-only state.
+				// Useful for data stores in case we hit some critical error,
+				// to switch to a mode where user edits are not accepted
+				this.set_readonlyPermissions(true, oldReadonlyValue, disconnectReason);
+			}
+		} finally {
+			this._closingDisconnectCause = previousClosingCause;
 		}
 	}
 
