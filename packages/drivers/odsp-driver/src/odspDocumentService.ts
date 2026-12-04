@@ -45,7 +45,10 @@ import { OdspDocumentStorageService } from "./odspDocumentStorageManager.js";
 import { hasOdcOrigin } from "./odspUrlHelper.js";
 import { getOdspResolvedUrl } from "./odspUtils.js";
 import { OpsCache } from "./opsCaching.js";
-import { RetryErrorsStorageAdapter } from "./retryErrorsStorageAdapter.js";
+import {
+	DisconnectedFlushError,
+	RetryErrorsStorageAdapter,
+} from "./retryErrorsStorageAdapter.js";
 
 function getDeltaStreamDisposalError(error: unknown): Error | undefined {
 	try {
@@ -58,9 +61,10 @@ function getDeltaStreamDisposalError(error: unknown): Error | undefined {
 							new NonRetryableError(message, error.errorType, { driverVersion: undefined }),
 					);
 		}
-		if (error === undefined || error instanceof Error) {
-			return error;
+		if (error === undefined) {
+			return undefined;
 		}
+		// Copy the message so connection disposal never has to read it from an unrecognized cause.
 		return new Error(extractLogSafeErrorProperties(error, true /* sanitizeStack */).message);
 	} catch {
 		// An unreadable cause must not prevent the connection from closing.
@@ -212,11 +216,12 @@ export class OdspDocumentService
 					if (currentConnection !== undefined && !currentConnection.disposed) {
 						return currentConnection.flush();
 					}
-					// A disconnect between flush requests did not reject a pending flush, but still caused this failure.
-					throw (
-						deltaStream?.lastDisconnectError ??
-						new Error("Disconnected while uploading summary (attempt to perform flush())")
-					);
+					// A cached disconnect cause can carry retry advice for the connection, not for this upload.
+					const disconnectCause = deltaStream?.lastDisconnectError;
+					if (disconnectCause !== undefined) {
+						throw new DisconnectedFlushError(disconnectCause);
+					}
+					throw new Error("Disconnected while uploading summary (attempt to perform flush())");
 				},
 				() => {
 					return this.odspDelayLoadedDeltaStream?.relayServiceTenantAndSessionId;

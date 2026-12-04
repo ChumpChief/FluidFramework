@@ -24,6 +24,13 @@ import {
 
 import { runWithRetry } from "./retryUtils.js";
 
+/** A disconnected delta connection cannot be recovered by retrying the storage upload. */
+export class DisconnectedFlushError extends Error {
+	public constructor(public readonly disconnectCause: Error) {
+		super("Disconnected while uploading summary (attempt to perform flush())");
+	}
+}
+
 export class RetryErrorsStorageAdapter implements IDocumentStorageService, IDisposable {
 	private _disposed = false;
 	constructor(
@@ -84,10 +91,17 @@ export class RetryErrorsStorageAdapter implements IDocumentStorageService, IDisp
 		context: ISummaryContext,
 	): Promise<string> {
 		// Creation flow with attachment blobs - need to do retries!
-		return this.runWithRetry(
-			async () => this.internalStorageService.uploadSummaryWithContext(summary, context),
-			"storage_uploadSummaryWithContext",
-		);
+		try {
+			return await this.runWithRetry(
+				async () => this.internalStorageService.uploadSummaryWithContext(summary, context),
+				"storage_uploadSummaryWithContext",
+			);
+		} catch (error) {
+			if (error instanceof DisconnectedFlushError) {
+				throw error.disconnectCause;
+			}
+			throw error;
+		}
 	}
 
 	public async downloadSummary(handle: ISummaryHandle): Promise<ISummaryTree> {

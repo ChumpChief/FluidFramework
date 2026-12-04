@@ -267,6 +267,7 @@ describe("loader unit test", () => {
 		"socket authorization error",
 		"disposal from disconnected listener",
 		"disposal from disconnected listener after a fatal NACK",
+		"disposal from closed listener after a fatal NACK",
 		"explicit disposal",
 	] as const) {
 		it(`preserves the runtime disposal cause after ${trigger}`, async () => {
@@ -354,10 +355,10 @@ describe("loader unit test", () => {
 			});
 			await new Promise<void>((resolve) => setTimeout(resolve, 0));
 			assert(connection.listenerCount("disconnect") > 0);
-			const fatalNack = trigger === "disposal from disconnected listener after a fatal NACK";
-			const disposeOnDisconnect =
-				trigger === "disposal from disconnected listener" || fatalNack;
-			if (disposeOnDisconnect) {
+			const fatalNack = trigger.endsWith("after a fatal NACK");
+			const disposeOnClosed = trigger === "disposal from closed listener after a fatal NACK";
+			const disposeOnDisconnect = trigger.startsWith("disposal from disconnected listener");
+			if (disposeOnDisconnect || disposeOnClosed) {
 				const connected = new Promise<void>((resolve) =>
 					container.once("connected", () => resolve()),
 				);
@@ -388,7 +389,11 @@ describe("loader unit test", () => {
 					},
 				]);
 				await connected;
-				container.once("disconnected", () => container.dispose());
+				if (disposeOnClosed) {
+					container.once("closed", () => container.dispose());
+				} else {
+					container.once("disconnected", () => container.dispose());
+				}
 			}
 			const error = new NonRetryableError("test error", DriverErrorTypes.authorizationError, {
 				driverVersion: undefined,
@@ -414,7 +419,8 @@ describe("loader unit test", () => {
 				} else {
 					connection.emit("disconnect", error);
 				}
-				assert.deepEqual(closeErrors, disposeOnDisconnect ? [] : [undefined]);
+				const expectedCloseError = disposeOnClosed ? runtimeError : undefined;
+				assert.deepEqual(closeErrors, disposeOnDisconnect ? [] : [expectedCloseError]);
 				assert.deepEqual(disposalErrors, [undefined]);
 			}
 			if (fatalNack) {

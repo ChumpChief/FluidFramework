@@ -10,6 +10,7 @@ import {
 	DriverErrorTypes,
 	type IAnyDriverError,
 } from "@fluidframework/driver-definitions/internal";
+import { RetryableError } from "@fluidframework/driver-utils/internal";
 import { createOdspNetworkError } from "@fluidframework/odsp-doclib-utils/internal";
 import {
 	type IOdspResolvedUrl,
@@ -390,6 +391,8 @@ describe("OdspDocumentDeltaConnection tests", () => {
 			"service disposal with plain error",
 			"service disposal with generic Fluid error",
 			"service disposal with unprintable cause",
+			"service disposal with an unreadable error message",
+			"service disposal with a retryable read-only error",
 			"failed reconnects",
 		] as const) {
 			it(`preserves the disconnect cause between summary flushes after ${scenario}`, async () => {
@@ -421,6 +424,7 @@ describe("OdspDocumentDeltaConnection tests", () => {
 					);
 					const storage = await service.connectToStorage();
 					const emitSpy = sandbox.spy(socket, "emit");
+					let uploadSettled = false;
 					const uploadOutcome = storage
 						.uploadSummaryWithContext(
 							{
@@ -433,7 +437,11 @@ describe("OdspDocumentDeltaConnection tests", () => {
 								proposalHandle: undefined,
 							},
 						)
-						.catch((error: unknown) => error);
+						.catch((error: unknown) => error)
+						.then((outcome) => {
+							uploadSettled = true;
+							return outcome;
+						});
 					let disconnectReason: IAnyDriverError | undefined;
 					connection.once("disconnect", (reason) => {
 						disconnectReason = reason;
@@ -458,11 +466,28 @@ describe("OdspDocumentDeltaConnection tests", () => {
 					const plainError = scenario === "service disposal with plain error";
 					const genericError = scenario === "service disposal with generic Fluid error";
 					const unprintableCause = scenario === "service disposal with unprintable cause";
+					const unreadableMessage =
+						scenario === "service disposal with an unreadable error message";
+					const retryableReadOnlyError =
+						scenario === "service disposal with a retryable read-only error";
 					let disposalError: Error | undefined;
 					if (plainError) {
 						disposalError = new Error("test error");
 					} else if (genericError) {
 						disposalError = new GenericError("test error");
+					} else if (unreadableMessage) {
+						disposalError = new Error("test error");
+						Object.defineProperty(disposalError, "message", {
+							get: () => {
+								throw new Error("test unreadable message");
+							},
+						});
+					} else if (retryableReadOnlyError) {
+						disposalError = new RetryableError(
+							"test read-only error",
+							OdspErrorTypes.serviceReadOnly,
+							{ driverVersion: undefined },
+						);
 					} else if (
 						scenario === "connection disposal with error" ||
 						scenario === "service disposal with error"
@@ -490,6 +515,10 @@ describe("OdspDocumentDeltaConnection tests", () => {
 						assert.equal(createConnectionStub.callCount, 2);
 					}
 					await clock.tickAsync(500);
+					assert(
+						uploadSettled,
+						"a disconnected flush must end the upload without a storage retry",
+					);
 					assert(isFluidError(disconnectReason));
 					assert.strictEqual(await uploadOutcome, disconnectReason);
 					assert.equal(
@@ -501,10 +530,12 @@ describe("OdspDocumentDeltaConnection tests", () => {
 						disconnectReason.getTelemetryProperties().isCleanDeltaConnectionDisposal,
 						disposalError === undefined && !unprintableCause ? true : undefined,
 					);
-					if (plainError || genericError || unprintableCause) {
+					if (plainError || genericError || unprintableCause || unreadableMessage) {
 						assert.equal(
 							disconnectReason.message,
-							disposalError?.message ?? "Document service disposed with an error",
+							plainError || genericError
+								? disposalError?.message
+								: "Document service disposed with an error",
 						);
 						assert.equal(
 							disconnectReason.errorType,
@@ -515,6 +546,9 @@ describe("OdspDocumentDeltaConnection tests", () => {
 						assert.equal(disconnectReason.canRetry, false);
 					} else if (disposalError !== undefined) {
 						assert.strictEqual(disconnectReason, disposalError);
+						if (retryableReadOnlyError) {
+							assert.equal(disconnectReason.canRetry, true);
+						}
 					}
 				} finally {
 					service.dispose();

@@ -1245,11 +1245,22 @@ export class ConnectionManager implements IConnectionManager {
 		this.props.signalHandler(signals);
 	};
 
+	private closeForNack(error: ICriticalContainerError): void {
+		const previousClosingCause = this._closingDisconnectCause;
+		this._closingDisconnectCause = error;
+		try {
+			// The runtime can be disposed by a listener for either disconnect or close.
+			this.props.closeHandler(error);
+		} finally {
+			this._closingDisconnectCause = previousClosingCause;
+		}
+	}
+
 	// Always connect in write mode after getting nacked.
 	private readonly nackHandler = (documentId: string, messages: INack[]): void => {
 		const message = messages[0];
 		if (this._readonlyPermissions === true) {
-			this.props.closeHandler(
+			this.closeForNack(
 				createWriteError("writeOnReadOnlyDocument", { driverVersion: undefined }),
 			);
 			return;
@@ -1259,7 +1270,7 @@ export class ConnectionManager implements IConnectionManager {
 
 		// If the nack indicates we cannot retry, then close the container outright
 		if (!reconnectInfo.canRetry) {
-			this.props.closeHandler(reconnectInfo);
+			this.closeForNack(reconnectInfo);
 			return;
 		}
 
